@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="telegramparser.client/telegramparser.client.esproj">
+    <Build />
+    <Deploy />
+  </Project>
+  <Project Path="TelegramParser.Server/TelegramParser.Server.csproj" />
+</Solution>
