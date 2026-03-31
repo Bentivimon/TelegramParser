@@ -1,80 +1,85 @@
 ﻿import React, { useState } from "react";
-import Papa from "papaparse";
+import Menu from "./Menu";
+import CommentsForm from "./CommentsForm";
+import StatsView from "./StatsView";
 
-function TelegramUI() {
+function LoginForm() {
+    const [step, setStep] = useState("phone");
     const [phone, setPhone] = useState("");
     const [code, setCode] = useState("");
     const [password, setPassword] = useState("");
-    const [step, setStep] = useState("phone");
-    const [channel, setChannel] = useState("");
-    const [posts, setPosts] = useState([]);
     const [sessionId, setSessionId] = useState(null);
-    const [postCount, setPostCount] = useState(10);
-    const [commentCount, setCommentCount] = useState(5);
-    const [country, setCountry] = useState("UK"); // новий стейт
     const [statusMessage, setStatusMessage] = useState("");
 
     const API_KEY = import.meta.env.VITE_API_KEY || "***REMOVED***";
 
     const startLogin = async () => {
-        const res = await fetch("/api/TelegramParser/start", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "X-Api-Key": API_KEY
-            },
-            body: JSON.stringify(phone),
-        });
-        const data = await res.json();
-        setSessionId(data.sessionId);
-        setStatusMessage(`Статус: ${data.status}`);
+        const phoneRegex = /^\+\d{10,15}$/;
+        if (!phoneRegex.test(phone)) {
+            setStatusMessage("❌ Невірний формат телефону. Використовуйте формат +380XXXXXXXXX");
+            return;
+        }
 
-        if (data.status === "need_code") setStep("code");
-        else if (data.status === "need_password") setStep("password");
-        else if (data.status === "authorized") setStep("channel");
+        try {
+            const res = await fetch("/api/TelegramParser/start", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Api-Key": API_KEY
+                },
+                body: JSON.stringify(phone),
+            });
+            const data = await res.json();
+            setSessionId(data.sessionId);
+            setStatusMessage(`Статус: ${data.status}`);
+
+            if (data.status === "need_code") setStep("code");
+            else if (data.status === "need_password") setStep("password");
+            else if (data.status === "authorized") setStep("menu");
+        } catch (err) {
+            setStatusMessage(`Помилка: ${err.message}`);
+        }
     };
 
     const verifyCode = async () => {
-        const res = await fetch(`/api/TelegramParser/verify?sessionId=${sessionId}`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "X-Api-Key": API_KEY
-            },
-            body: JSON.stringify(code),
-        });
-        const data = await res.json();
-        setStatusMessage(`Статус: ${data.status}`);
+        try {
+            const res = await fetch(`/api/TelegramParser/verify?sessionId=${sessionId}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Api-Key": API_KEY
+                },
+                body: JSON.stringify(code),
+            });
+            const data = await res.json();
+            setStatusMessage(`Статус: ${data.status}`);
 
-        if (data.status === "need_password") setStep("password");
-        else if (data.status === "authorized") setStep("channel");
+            if (data.status === "need_password") setStep("password");
+            else if (data.status === "authorized") setStep("menu");
+        } catch (err) {
+            setStatusMessage(`Помилка: ${err.message}`);
+        }
     };
 
     const verifyPassword = async () => {
-        const res = await fetch(`/api/TelegramParser/password?sessionId=${sessionId}`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "X-Api-Key": API_KEY
-            },
-            body: JSON.stringify(password),
-        });
-        const data = await res.json();
-        setStatusMessage(`Статус: ${data.status}`);
+        try {
+            const res = await fetch(`/api/TelegramParser/password?sessionId=${sessionId}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Api-Key": API_KEY
+                },
+                body: JSON.stringify(password),
+            });
+            const data = await res.json();
+            setStatusMessage(`Статус: ${data.status}`);
 
-        if (data.status === "authorized") setStep("channel");
+            if (data.status === "authorized") setStep("menu");
+        } catch (err) {
+            setStatusMessage(`Помилка: ${err.message}`);
+        }
     };
 
-    const fetchPosts = async () => {
-        const url = `/api/TelegramParser/comments/channel/${channel}?sessionId=${sessionId}&posts=${postCount}&comments=${commentCount}&country=${country}`;
-        const res = await fetch(url, { headers: { "X-Api-Key": API_KEY } });
-        const csvText = await res.text();
-
-        const parsed = Papa.parse(csvText, { header: false });
-        setPosts(parsed.data);
-    };
-
-    // 🎨 Стилі
     const appStyle = {
         minHeight: "100vh",
         display: "flex",
@@ -122,15 +127,6 @@ function TelegramUI() {
         display: "block",
     };
 
-    const tableStyle = {
-        marginTop: "20px",
-        width: "100%",
-        borderCollapse: "collapse",
-        backgroundColor: "#0d1117",
-        borderRadius: "8px",
-        overflow: "hidden",
-    };
-
     return (
         <div style={appStyle}>
             <div style={containerStyle}>
@@ -160,48 +156,18 @@ function TelegramUI() {
                     </>
                 )}
 
-                {step === "channel" && (
-                    <>
-                        <h3>Введіть назву каналу</h3>
-                        <input style={inputStyle} value={channel} onChange={e => setChannel(e.target.value)} placeholder="channelName" />
+                {step === "menu" && <Menu onSelect={setStep} />}
+                {step === "comments" && <CommentsForm apiKey={API_KEY} sessionId={sessionId} onBack={() => setStep("menu")} />}
+                {step === "stats" && <StatsView apiKey={API_KEY} onBack={() => setStep("menu")} />}
 
-                        <h3>Кількість постів</h3>
-                        <input type="number" style={inputStyle} value={postCount} onChange={e => setPostCount(e.target.value)} />
-
-                        <h3>Кількість коментарів</h3>
-                        <input type="number" style={inputStyle} value={commentCount} onChange={e => setCommentCount(e.target.value)} />
-
-                        <h3>Країна</h3>
-                        <select style={inputStyle} value={country} onChange={e => setCountry(e.target.value)}>
-                            <option value="UK">UK</option>
-                            <option value="RU">RU</option>
-                        </select>
-
-                        <button style={buttonStyle} onClick={fetchPosts}>Отримати пости</button>
-
-                        {posts.length > 0 && (
-                            <table style={tableStyle}>
-                                <thead style={{ backgroundColor: "#21262d", color: "#fff" }}>
-                                    <tr>
-                                        {posts[0].map((col, i) => <th key={i} style={{ padding: "10px", borderBottom: "1px solid #30363d" }}>{col}</th>)}
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {posts.slice(1).map((row, i) => (
-                                        <tr key={i} style={{ borderBottom: "1px solid #30363d" }}>
-                                            {row.map((cell, j) => <td key={j} style={{ padding: "10px", color: "#e6edf3" }}>{cell}</td>)}
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        )}
-                    </>
+                {statusMessage && (
+                    <div style={{ marginTop: "20px", color: "#58a6ff", fontWeight: "bold" }}>
+                        {statusMessage}
+                    </div>
                 )}
-
-                {statusMessage && <div style={{ marginTop: "20px", color: "#58a6ff", fontWeight: "bold" }}>{statusMessage}</div>}
             </div>
         </div>
     );
 }
 
-export default TelegramUI;
+export default LoginForm;

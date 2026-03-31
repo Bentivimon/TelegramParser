@@ -29,6 +29,14 @@ namespace TelegramParser.Server.DB
                 entity.HasIndex(e => e.CommentDate)
                       .HasDatabaseName("idx_comments_date");
             });
+
+            modelBuilder.Entity<SenderCrossCountryStatisticEntity>(entity =>
+            {
+                entity.HasIndex(e => e.SenderId)
+                      .IsUnique()
+                      .HasDatabaseName("uq_sender");
+            });
+
         }
     }
 }

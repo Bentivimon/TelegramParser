@@ -87,6 +87,10 @@ namespace TelegramParser.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("SenderId")
+                        .IsUnique()
+                        .HasDatabaseName("uq_sender");
+
                     b.ToTable("SenderCrossCountryStatistics");
                 });
 #pragma warning restore 612, 618
