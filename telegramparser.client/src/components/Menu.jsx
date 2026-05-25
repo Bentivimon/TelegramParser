@@ -12,6 +12,7 @@ function Menu({ onSelect }) {
             <h3>Оберіть дію</h3>
             <button style={buttonStyle} onClick={() => onSelect("comments")}>Отримати коментарі</button>
             <button style={buttonStyle} onClick={() => onSelect("stats")}>Вивід статистики авторів</button>
+            <button style={buttonStyle} onClick={() => onSelect("analytics")}>Аналітика</button>
         </>
     );
 }

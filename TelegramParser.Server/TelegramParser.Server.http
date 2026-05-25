@@ -1,6 +1,0 @@
-@TelegramParser.Server_HostAddress = http://localhost:5001
-
-GET {{TelegramParser.Server_HostAddress}}/weatherforecast/
-Accept: application/json
-
-###

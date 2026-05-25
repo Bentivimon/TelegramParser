@@ -4,17 +4,21 @@ function StatsView({ apiKey, onBack }) {
     const [authorStats, setAuthorStats] = useState([]);
 
     const fetchAuthorStats = async () => {
-        const res = await fetch("/api/TelegramParser/stats/senders", {
-            method: "GET",
-            headers: { "X-Api-Key": apiKey }
-        });
-        const data = await res.json();
-        setAuthorStats(data);
+        try {
+            const res = await fetch("/api/telegram/stats/senders", {
+                method: "GET",
+                headers: { "X-Api-Key": apiKey }
+            });
+            const data = await res.json();
+            setAuthorStats(data);
+        } catch (err) {
+            console.error("Помилка отримання статистики:", err);
+        }
     };
 
     const buttonStyle = { width: "100%", padding: "12px", marginTop: "10px", borderRadius: "8px", border: "none", backgroundColor: "#238636", color: "#fff" };
     const tableWrapperStyle = { marginTop: "20px", maxHeight: "400px", overflowY: "auto", overflowX: "auto", borderRadius: "8px" };
-    const tableStyle = { width: "600px", borderCollapse: "collapse", backgroundColor: "#0d1117" }; // фіксована ширина
+    const tableStyle = { width: "600px", borderCollapse: "collapse", backgroundColor: "#0d1117" };
     const thStyle = { position: "sticky", top: 0, backgroundColor: "#21262d", color: "#fff", padding: "10px", borderBottom: "1px solid #30363d" };
 
     return (
@@ -37,9 +41,9 @@ function StatsView({ apiKey, onBack }) {
                         <tbody>
                             {authorStats.map((row, i) => (
                                 <tr key={i} style={{ borderBottom: "1px solid #30363d" }}>
-                                    <td style={{ padding: "10px", color: "#e6edf3" }}>{row.senderId}</td>
-                                    <td style={{ padding: "10px", color: "#e6edf3" }}>{row.uaCommentsCount}</td>
-                                    <td style={{ padding: "10px", color: "#e6edf3" }}>{row.ruCommentsCount}</td>
+                                    <td style={{ padding: "10px", color: "#e6edf3" }}>{row.SenderId}</td>
+                                    <td style={{ padding: "10px", color: "#e6edf3" }}>{row.UaCommentsCount}</td>
+                                    <td style={{ padding: "10px", color: "#e6edf3" }}>{row.RuCommentsCount}</td>
                                 </tr>
                             ))}
                         </tbody>

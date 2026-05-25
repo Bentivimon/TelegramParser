@@ -1,40 +1,7 @@
 import { fileURLToPath, URL } from 'node:url';
-
 import { defineConfig } from 'vite';
 import plugin from '@vitejs/plugin-react';
-import fs from 'fs';
-import path from 'path';
-import child_process from 'child_process';
-import { env } from 'process';
 
-const baseFolder =
-    env.APPDATA !== undefined && env.APPDATA !== ''
-        ? `${env.APPDATA}/ASP.NET/https`
-        : `${env.HOME}/.aspnet/https`;
-
-const certificateName = "telegramparser.client";
-const certFilePath = path.join(baseFolder, `${certificateName}.pem`);
-const keyFilePath = path.join(baseFolder, `${certificateName}.key`);
-
-if (!fs.existsSync(baseFolder)) {
-    fs.mkdirSync(baseFolder, { recursive: true });
-}
-
-if (!fs.existsSync(certFilePath) || !fs.existsSync(keyFilePath)) {
-    if (0 !== child_process.spawnSync('dotnet', [
-        'dev-certs',
-        'https',
-        '--export-path',
-        certFilePath,
-        '--format',
-        'Pem',
-        '--no-password',
-    ], { stdio: 'inherit', }).status) {
-        throw new Error("Could not create certificate.");
-    }
-}
-
-// https://vitejs.dev/config/
 export default defineConfig({
     plugins: [plugin()],
     resolve: {
@@ -45,16 +12,27 @@ export default defineConfig({
     server: {
         proxy: {
             '/api': {
-                target: 'http://localhost:5001',
+                target: 'http://localhost:8030', // бекенд management-app
+                //target: 'http://management-app:8000',
                 changeOrigin: true,
                 secure: false,
+            },
+            '/analytics1': {
+                target: 'http://localhost:8010',
+                //target: 'http://detection-app:8000',
+                changeOrigin: true,
+                secure: false,
+                rewrite: path => path.replace(/^\/analytics1/, '')
+            },
+            '/analytics2': {
+                target: 'http://localhost:8020',
+                //target: 'http://channel-audience-app:8000',
+                changeOrigin: true,
+                secure: false,
+                rewrite: path => path.replace(/^\/analytics2/, '')
             }
         },
-        // allow the ngrok host (or other dev hosts) to access the dev server
-        allowedHosts: [
-            'viva-chordal-tawdrily.ngrok-free.dev'
-        ],
-        port: parseInt(env.DEV_SERVER_PORT || '5002'),
+        port: parseInt(process.env.VITE_DEV_SERVER_PORT || '5002'),
         https: false
     }
-})
+});
