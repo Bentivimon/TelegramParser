@@ -1,0 +1,75 @@
+version: "3.9"
+
+services:
+  channel-audience-app:
+    build:
+      context: ./TelegramParser.ChannelAudience
+      dockerfile: Dockerfile
+    ports:
+      - "8010:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: telegram
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 1234qwerty
+    volumes:
+      - ./output:/app/srv
+
+  detection-app:
+    build:
+      context: ./TelegramParser.Detection
+      dockerfile: Dockerfile
+    ports:
+      - "8020:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: telegram
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 1234qwerty
+    volumes:
+      - ./output-detection:/app/output
+
+  management-app:
+    build:
+      context: ./TelegramParser.ServerPy
+      dockerfile: Dockerfile
+    ports:
+      - "8030:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: telegram
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 1234qwerty
+    volumes:
+      - ./output-management:/app/output
+      - ./sessions:/app/sessions
+
+  client-app:   # новий сервіс для фронтенду
+    build:
+      context: ./telegramparser.client
+      dockerfile: Dockerfile
+    ports:
+      - "5002:80"
+    depends_on:
+      - management-app
+      - channel-audience-app
+      - detection-app
+
+  postgres:
+    image: postgres:15
+    container_name: telegram_parser_db
+    restart: always
+    environment:
+      POSTGRES_DB: telegram
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 1234qwerty
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+volumes:
+  pg_data:

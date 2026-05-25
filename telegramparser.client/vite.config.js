@@ -12,21 +12,21 @@ export default defineConfig({
     server: {
         proxy: {
             '/api': {
-                target: 'http://localhost:8030', // бекенд management-app
-                //target: 'http://management-app:8000',
+                //target: 'http://localhost:8030', // бекенд management-app
+                target: 'http://management-app:8000',
                 changeOrigin: true,
                 secure: false,
             },
             '/analytics1': {
-                target: 'http://localhost:8010',
-                //target: 'http://detection-app:8000',
+                //target: 'http://localhost:8010',
+                target: 'http://detection-app:8000',
                 changeOrigin: true,
                 secure: false,
                 rewrite: path => path.replace(/^\/analytics1/, '')
             },
             '/analytics2': {
-                target: 'http://localhost:8020',
-                //target: 'http://channel-audience-app:8000',
+                //target: 'http://localhost:8020',
+                target: 'http://channel-audience-app:8000',
                 changeOrigin: true,
                 secure: false,
                 rewrite: path => path.replace(/^\/analytics2/, '')
