@@ -40,6 +40,11 @@ ScaffoldingReadMe.txt
 ~$*
 *~
 CodeCoverage/
+# docs/ is published (architecture, auth/collection write-up, diagrams) - tracked intentionally
+testkit/results/
+testkit/for_colleague/
+testkit/*.zip
+# raw per-run evidence (real scraped Telegram comments, xlsx exports) - must stay out of a public repo
 
 # MSBuild Binary and Structured Log
 *.binlog
@@ -58,6 +63,8 @@ nunit-*.xml
 /output-detection
 /output-management
 /sessions
+/raw_storage
+/export_catalog
 
 # Logs
 logs
@@ -83,3 +90,18 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Python (tests/, and any future src/ Python tooling)
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Ad-hoc scratch files created directly in the repo root during manual
+# testing/debugging (DB dumps, one-off psql query files, throwaway
+# search-result exports) - never meant to be tracked; real scraped
+# Telegram data must never enter git history. Root-anchored so legitimate
+# tracked files under sql/, docs/, testkit/, etc. are unaffected.
+/*.sql
+/*.csv
+/*.xlsx
+

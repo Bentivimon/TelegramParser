@@ -4,6 +4,8 @@ import Menu from "./Menu";
 import CommentsForm from "./CommentsForm";
 import StatsView from "./StatsView";
 import Analytics from "./Analytics";
+import SenderCommentsView from "./SenderCommentsView";
+import ExportForm from "./ExportForm";
 
 function LoginForm() {
     const [step, setStep] = useState("login");
@@ -13,6 +15,7 @@ function LoginForm() {
     const [appId, setAppId] = useState("");
     const [appHash, setAppHash] = useState("");
     const [password, setPassword] = useState("");
+    const [selectedSender, setSelectedSender] = useState(null);
 
     const API_KEY = import.meta.env.VITE_API_KEY || "***REMOVED***";
 
@@ -34,20 +37,17 @@ function LoginForm() {
             const data = await res.json();
             setSessionId(data.sessionId);
 
-            // якщо вже авторизований
             if (data.status === "authorized") {
                 setStatusMessage(`✅ Авторизація успішна (користувач: ${data.username})`);
                 setStep("menu");
                 return;
             }
 
-            // якщо треба QR
             if (data.qrLink) {
                 setQrLink(data.qrLink);
                 setStatusMessage("📲 Скануйте QR у Telegram");
                 setStep("qr");
 
-                // одразу викликаємо confirm
                 const confirmRes = await fetch("/api/telegram/qr/confirm", {
                     method: "POST",
                     headers: {
@@ -168,8 +168,25 @@ function LoginForm() {
 
                 {step === "menu" && <Menu onSelect={setStep} />}
                 {step === "comments" && <CommentsForm apiKey={API_KEY} sessionId={sessionId} onBack={() => setStep("menu")} />}
-                {step === "stats" && <StatsView apiKey={API_KEY} onBack={() => setStep("menu")} />}
                 {step === "analytics" && <Analytics onBack={() => setStep("menu")} />}
+                {step === "stats" && (
+                    <StatsView
+                        apiKey={API_KEY}
+                        onBack={() => setStep("menu")}
+                        onSelectSender={(id) => {
+                            setSelectedSender(id);
+                            setStep("senderComments");
+                        }}
+                    />
+                )}
+                {step === "senderComments" && (
+                    <SenderCommentsView
+                        senderId={selectedSender}
+                        apiKey={API_KEY}
+                        onBack={() => setStep("stats")}
+                    />
+                )}
+                {step === "export" && <ExportForm apiKey={API_KEY} onBack={() => setStep("menu")} />}
 
                 {statusMessage && (
                     <div style={{ marginTop: "20px", color: "#58a6ff", fontWeight: "bold" }}>

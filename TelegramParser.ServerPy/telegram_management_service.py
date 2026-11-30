@@ -4,8 +4,16 @@ import io
 import aiohttp
 from telethon.tl.types import Channel, Message
 from sqlalchemy import Column, BigInteger, Integer, Text, DateTime
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import declarative_base
-
+from typing import List
+import time
+import datetime as dt
+import raw_storage
+import language_id
+import text_normalize
+import search_query
+import export_catalog
 Base = declarative_base()
 
 class CommentEntity(Base):
@@ -19,6 +27,13 @@ class CommentEntity(Base):
     CommentText = Column(Text, nullable=False)
     SenderId = Column(BigInteger, nullable=False)
     Country = Column(Text, nullable=False)
+    # requires sql/migrations/0001_collection_provenance.sql - see raw_storage.py
+    CollectionId = Column(UUID(as_uuid=True), nullable=True)
+    # requires sql/migrations/0003_language_normalization.sql - see
+    # language_id.py / text_normalize.py
+    Language = Column(Text, nullable=True)
+    NormalizedText = Column(Text, nullable=True)
+    ThreadId = Column(Integer, nullable=True)
 
 class TelegramManagementService:
     def __init__(self, unit_of_work, auth_service, statistics_queue, data_analysis_urls, logger):
@@ -28,6 +43,15 @@ class TelegramManagementService:
         self._data_analysis_urls = data_analysis_urls or []
         self._logger = logger
 
+    async def audit(self, actor: str, operation: str, resource: str | None, status: str, detail: str | None = None):
+        """Best-effort audit append - see audit_log.py / docs/security_policy.md.
+        Never raises: a missing migration or a transient DB error must not
+        turn an audit-logging call into a request failure."""
+        try:
+            await self._unit_of_work.audit_log.append(actor, operation, resource, status, detail)
+        except Exception as ex:
+            self._logger.error("AuditLog.append failed (migration 0002 applied?): %s", ex)
+
     async def get_sender_cross_country_statistics(self):
         entities = await self._unit_of_work.get_sender_cross_country_statistics()
         result = []
@@ -36,6 +60,28 @@ class TelegramManagementService:
                 "SenderId": e.SenderId,
                 "UaCommentsCount": e.UaCommentsCount,
                 "RuCommentsCount": e.RuCommentsCount
+            })
+        return result
+
+    async def get_comments_by_sender(self, sender_id: int, country: str | None, order: str):
+        query = await self._unit_of_work.comments.get_by_sender(sender_id)
+
+        if country:
+            query = [c for c in query if c.Country == country]
+
+        reverse = (order.lower() == "desc")
+        query.sort(key=lambda c: c.CommentDate, reverse=reverse)
+
+        result = []
+        for c in query:
+            result.append({
+                "ChannelUserName": c.ChannelUserName,
+                "PostId": c.PostId,
+                "CommentId": c.CommentId,
+                "CommentDate": c.CommentDate.isoformat() if c.CommentDate else "",
+                "CommentText": c.CommentText,
+                "SenderId": c.SenderId,
+                "Country": c.Country
             })
         return result
 
@@ -60,9 +106,54 @@ class TelegramManagementService:
                 posts.append(msg)
             await asyncio.sleep(0.5)  # flood wait protection
 
-        # collect comments
-        entities = await self._collect_comment_entities(client, channel, posts, channel_username, comments_count,
-                                                        country)
+        # --- provenance: a real collection attempt is starting (checklist Z1
+        # chain-of-custody / Z2 collection history). collection_id is fresh
+        # per call, so raw_storage.write_raw_artifact() below can never clash
+        # with a previous run's files.
+        collection_id = raw_storage.new_collection_id()
+        started_at = dt.datetime.now(dt.timezone.utc)
+        try:
+            await self._unit_of_work.collection_runs.start(
+                collection_id, channel_username, country, posts_count, comments_count, started_at)
+        except Exception as ex:
+            # Most likely cause: sql/migrations/0001_collection_provenance.sql
+            # has not been applied yet. Do not fail the whole collection over
+            # a provenance-tracking problem - log it and continue without a
+            # CollectionRuns row (CollectionId stays NULL on the rows below).
+            self._logger.error("CollectionRuns.start failed (migration 0001 applied?): %s", ex)
+            collection_id = None
+
+        try:
+            # collect comments
+            entities, raw_rows = await self._collect_comment_entities(
+                client, channel, posts, channel_username, comments_count, country, collection_id)
+
+            raw_result = None
+            if collection_id is not None:
+                try:
+                    raw_result = raw_storage.write_raw_artifact(
+                        collection_id, channel_username, country, posts_count, comments_count, raw_rows)
+                except raw_storage.RawStorageError as ex:
+                    self._logger.error("Failed to write RAW artifact for %s: %s", collection_id, ex)
+
+            if collection_id is not None:
+                try:
+                    await self._unit_of_work.collection_runs.finish(
+                        collection_id, "success", dt.datetime.now(dt.timezone.utc),
+                        raw_row_count=raw_result.row_count if raw_result else None,
+                        raw_sha256=raw_result.sha256 if raw_result else None,
+                        raw_sha512=raw_result.sha512 if raw_result else None)
+                except Exception as ex:
+                    self._logger.error("CollectionRuns.finish failed for %s: %s", collection_id, ex)
+        except Exception:
+            if collection_id is not None:
+                try:
+                    await self._unit_of_work.collection_runs.finish(
+                        collection_id, "error", dt.datetime.now(dt.timezone.utc),
+                        error_message="collection failed - see application logs")
+                except Exception as ex:
+                    self._logger.error("CollectionRuns.finish (error path) failed for %s: %s", collection_id, ex)
+            raise
 
         # enqueue statistics update
         await self._statistics_queue.queue_update_async()
@@ -70,13 +161,30 @@ class TelegramManagementService:
         # build CSV
         return self._generate_csv_from_entities(entities)
 
-    async def _collect_comment_entities(self, client, channel, posts, channel_username, comments_count, country):
+    async def _collect_comment_entities(self, client, channel, posts, channel_username, comments_count, country,
+                                         collection_id=None):
         entities = []
+        raw_rows = []
         for msg in posts:
             if msg.replies and msg.replies.replies > 0:
+                start = time.perf_counter()
                 async for reply in client.iter_messages(channel, reply_to=msg.id, limit=comments_count):
                     comment_date = getattr(reply, "date", None)
                     comment_text = (reply.message or "").replace("\r", " ").replace("\n", " ")
+                    # RAW: every reply actually observed from Telegram this run,
+                    # independent of whether it turns out to be a duplicate -
+                    # this is the pre-dedup layer the checklist's WORM/hashing
+                    # requirement is about (see raw_storage.py).
+                    raw_rows.append({
+                        "ChannelUserName": channel_username,
+                        "PostId": msg.id,
+                        "CommentId": reply.id,
+                        "CommentDate": comment_date.isoformat() if comment_date else "",
+                        "CommentText": comment_text,
+                        "SenderId": reply.sender_id or -1,
+                        "Country": country,
+                        "ObservedAtUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    })
                     existed = await self._unit_of_work.comments.get_by_post_comment_and_channel(channel_username,
                                                                                                 msg.id, reply.id)
                     if not existed:
@@ -90,6 +198,13 @@ class TelegramManagementService:
                             "Country": country
                         }
                         entities.append(comment)
+                        # Z3-LID-NORMALIZATION: computed once, at first ingestion,
+                        # same "set only when newly created" policy as CollectionId
+                        # above - re-observing an existing comment never overwrites
+                        # its stored Language/NormalizedText/ThreadId.
+                        lang_result = language_id.detect_language(comment_text)
+                        normalized_text = text_normalize.normalize_text(comment_text)
+                        thread_id = self._thread_id_for(reply, msg)
                         entity = CommentEntity(
                             ChannelUserName=channel_username,
                             PostId=msg.id,
@@ -97,7 +212,14 @@ class TelegramManagementService:
                             CommentDate=comment_date,
                             CommentText=comment_text,
                             SenderId=reply.sender_id or -1,
-                            Country=country
+                            Country=country,
+                            # a row's CollectionId reflects when it was FIRST
+                            # ingested - a later re-collection that merely
+                            # re-observes an existing comment does not touch it
+                            CollectionId=collection_id,
+                            Language=lang_result.code,
+                            NormalizedText=normalized_text,
+                            ThreadId=thread_id
                         )
                         await self._unit_of_work.comments.add(entity)
                     else:
@@ -111,8 +233,31 @@ class TelegramManagementService:
                             "Country": existed.Country
                         })
                     await asyncio.sleep(0.5)
+                end = time.perf_counter()  # кінець заміру
+                duration_ms = (end - start) * 1000
+                self._logger.info(f"Отримання + обробка одного коментаря зайняла {duration_ms:.2f} мс")
         await self._unit_of_work.save_changes()
-        return entities
+        return entities, raw_rows
+
+    @staticmethod
+    def _thread_id_for(reply, msg):
+        """Z3-LID-NORMALIZATION "thread_id": best-effort grouping of a reply
+        into the discussion thread it belongs to. Telethon exposes
+        reply.reply_to.reply_to_top_id for a reply-to-a-reply (the root of
+        the thread); a reply directly to the channel post itself has no
+        reply_to_top_id, so the post's own id (msg.id) is the thread root.
+        Defensive by design: this depends on telethon's object shape, which
+        is not something this codebase controls, so any missing/unexpected
+        attribute falls back to msg.id rather than raising - a best-effort
+        grouping key, not a guaranteed-correct one. Not independently unit
+        tested (it needs a live Telethon reply object); see language_id.py/
+        text_normalize.py for the parts of this requirement that are."""
+        try:
+            reply_to = getattr(reply, "reply_to", None)
+            top_id = getattr(reply_to, "reply_to_top_id", None) if reply_to else None
+            return top_id or msg.id
+        except Exception:
+            return msg.id
 
     def _generate_csv_from_entities(self, entities):
         output = io.StringIO()
@@ -152,3 +297,91 @@ class TelegramManagementService:
                             self._logger.info("Data analysis POST to %s succeeded.", analyze_url)
                 except Exception as ex:
                     self._logger.error("Failed to POST data analysis request to %s: %s", url, ex)
+
+    async def get_comments_for_senders(self, sender_ids: List[int], country: str):
+        # базовий запит
+        query = await self._unit_of_work.comments.get_by_senders(sender_ids)
+
+        # фільтрація по країні
+        if country and country.upper() in ("UK", "RU"):
+            query = [c for c in query if c.Country == country.upper()]
+        # якщо country == "Both" або пусто — не фільтруємо
+
+        # формуємо результат
+        result = []
+        for c in query:
+            result.append({
+                "ChannelUserName": c.ChannelUserName,
+                "PostId": c.PostId,
+                "CommentId": c.CommentId,
+                "CommentDate": c.CommentDate.isoformat() if c.CommentDate else "",
+                "CommentText": c.CommentText,
+                "SenderId": c.SenderId,
+                "Country": c.Country
+            })
+        return result
+
+    async def search_comments(self, text_query, country, language, sender_id, channel,
+                               date_from, date_to, limit, offset):
+        """Z3-D31-SEARCH. Returns (results, mode) - see
+        CommentsRepository.search() for what "mode" means (indexed vs
+        fallback vs metadata-only). text_query is sanitized here, not left
+        to the caller, so every caller (API endpoint, future callers) gets
+        the same length cap / control-character stripping for free."""
+        sanitized_query = search_query.sanitize_query(text_query)
+        rows, mode = await self._unit_of_work.comments.search(
+            text_query=sanitized_query or None,
+            country=country,
+            language=language,
+            sender_id=sender_id,
+            channel=channel,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
+        results = []
+        for comment, rank in rows:
+            results.append({
+                "ChannelUserName": comment.ChannelUserName,
+                "PostId": comment.PostId,
+                "CommentId": comment.CommentId,
+                "CommentDate": comment.CommentDate.isoformat() if comment.CommentDate else "",
+                "CommentText": comment.CommentText,
+                "NormalizedText": comment.NormalizedText,
+                "SenderId": comment.SenderId,
+                "Country": comment.Country,
+                "Language": comment.Language,
+                "ThreadId": comment.ThreadId,
+                "Rank": float(rank) if rank is not None else None,
+            })
+        return results, mode
+
+    async def export_search_results(self, text_query, country, language, sender_id, channel,
+                                     date_from, date_to, fmt, max_rows, actor="api-key"):
+        """Z3-D31-SEARCH "controlled export ... with a manifest". Runs the
+        same search as search_comments() (capped at max_rows, no pagination
+        - this is a one-shot export, not a paged UI query) and writes the
+        result set through export_catalog.py's WORM-style
+        write_export_artifact(), so the export can later be proven to be
+        exactly what was produced for these filters."""
+        results, mode = await self.search_comments(
+            text_query, country, language, sender_id, channel, date_from, date_to,
+            limit=max_rows, offset=0)
+
+        fieldnames = ["ChannelUserName", "PostId", "CommentId", "CommentDate", "CommentText",
+                      "NormalizedText", "SenderId", "Country", "Language", "ThreadId"]
+        filters = {
+            "q": text_query or None,
+            "country": country,
+            "language": language,
+            "sender_id": sender_id,
+            "channel": channel,
+            "date_from": date_from.isoformat() if date_from else None,
+            "date_to": date_to.isoformat() if date_to else None,
+            "mode": mode,
+        }
+        export_id = export_catalog.new_export_id()
+        write_result = export_catalog.write_export_artifact(
+            export_id, fmt, results, fieldnames, filters, actor=actor)
+        return write_result, mode

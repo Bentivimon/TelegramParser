@@ -46,6 +46,8 @@ services:
     volumes:
       - ./output-management:/app/output
       - ./sessions:/app/sessions
+      - ./raw_storage:/app/raw_storage
+      - ./export_catalog:/app/export_catalog
 
   client-app:   # новий сервіс для фронтенду
     build:

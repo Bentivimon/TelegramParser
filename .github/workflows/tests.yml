@@ -1,0 +1,28 @@
+name: tests
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+    branches: [main, development]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: |
+          pip install pytest
+          # Full app deps are heavier (telethon, sklearn, etc.) and not all
+          # needed just to collect/run the current skipped stubs; install
+          # from ServerPy's requirements once real tests need them:
+          # pip install -r TelegramParser.ServerPy/requirements.txt
+
+      - name: Run tests
+        run: pytest tests/ -v

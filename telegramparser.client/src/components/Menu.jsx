@@ -13,6 +13,7 @@ function Menu({ onSelect }) {
             <button style={buttonStyle} onClick={() => onSelect("comments")}>Отримати коментарі</button>
             <button style={buttonStyle} onClick={() => onSelect("stats")}>Вивід статистики авторів</button>
             <button style={buttonStyle} onClick={() => onSelect("analytics")}>Аналітика</button>
+            <button style={buttonStyle} onClick={() => onSelect("export")}>Експорт у CSV</button>
         </>
     );
 }

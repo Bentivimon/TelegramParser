@@ -23,7 +23,7 @@ app.add_middleware(
     allow_methods=["*"],            # GET, POST, PUT, DELETE...
     allow_headers=["*"],            # всі заголовки
 )
-API_TOKEN = os.getenv("API_TOKEN", "***REMOVED***")
+API_TOKEN = "***REMOVED***"
 
 def get_pg_connection_string() -> str:
     host = os.getenv("POSTGRES_HOST", "localhost")
@@ -552,24 +552,21 @@ def check_token(api_token: str | None):
         raise HTTPException(status_code=403, detail="Invalid ApiToken")
 
 @app.post("/analyze")
-def analyze(background_tasks: BackgroundTasks, api_token: str = Header(None)):
-    check_token(api_token)
+def analyze(background_tasks: BackgroundTasks):
     folder_name=str(int(time.time()))
     folder_path=os.path.join(OUTPUT_DIR,folder_name)
     background_tasks.add_task(run_analysis,folder_path)
     return {"folder":folder_name,"status":"queued"}
 
 @app.get("/results")
-def list_latest_results(api_token: str = Header(None)):
-    check_token(api_token)
+def list_latest_results():
     folders=sorted(os.listdir(OUTPUT_DIR))
     if not folders: return {"error":"no results yet"}
     latest=folders[-1]; path=os.path.join(OUTPUT_DIR,latest)
     return {"folder":latest,"files":os.listdir(path)}
 
 @app.get("/results/{filename}")
-def get_file(filename: str, api_token: str = Header(None)):
-    check_token(api_token)
+def get_file(filename: str):
     folders=sorted(os.listdir(OUTPUT_DIR))
     if not folders: return {"error":"no results yet"}
     latest=folders[-1]; path=os.path.join(OUTPUT_DIR,latest,filename)

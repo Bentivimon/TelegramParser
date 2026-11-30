@@ -73,7 +73,7 @@ app.add_middleware(
     allow_methods=["*"],            # GET, POST, PUT, DELETE...
     allow_headers=["*"],            # всі заголовки
 )
-API_TOKEN = os.getenv("API_TOKEN", "***REMOVED***")
+API_TOKEN = "***REMOVED***"
 OUTPUT_DIR = "output"
 DENSE_MARK = "dense"
 CFG = {
@@ -1629,9 +1629,7 @@ def check_token(api_token: str | None):
         raise HTTPException(status_code=403, detail="Invalid ApiToken")
 
 @app.post("/analyze")
-async def analyze(background_tasks: BackgroundTasks, input_path: str = None, api_token: str = Header(None)):
-    check_token(api_token)
-
+async def analyze(background_tasks: BackgroundTasks, input_path: str = None):
     if input_path is None:
         input_path = os.getenv("DATA_PATH", "data.csv")
     ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
@@ -1640,8 +1638,7 @@ async def analyze(background_tasks: BackgroundTasks, input_path: str = None, api
     return {"status": "started", "output_dir": out_dir}
 
 @app.get("/results")
-async def list_results(api_token: str = Header(None)):
-    check_token(api_token)
+async def list_results():
     if not os.path.exists(OUTPUT_DIR):
         return {"status": "no results"}
     runs = sorted(os.listdir(OUTPUT_DIR))
@@ -1652,8 +1649,7 @@ async def list_results(api_token: str = Header(None)):
     return {"latest_run": runs[-1], "files": files}
 
 @app.get("/results/{filename}")
-async def get_result(filename: str, api_token: str = Header(None)):
-    check_token(api_token)
+async def get_result(filename: str):
     runs = sorted(os.listdir(OUTPUT_DIR))
     if not runs:
         return JSONResponse({"error": "no results"}, status_code=404)
