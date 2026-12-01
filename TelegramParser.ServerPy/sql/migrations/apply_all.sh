@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Applies all prepared migrations (0001-0004), in order, against the
+# Applies all prepared migrations (0001-0005), in order, against the
 # running `telegram_parser_db` container.
 #
 # NOT run by anything automatically - this script exists so you don't
@@ -26,8 +26,9 @@
 # restart management-app so its code picks up the new columns - and NOT
 # before, since the Comments INSERT always sets CollectionId/Language/
 # NormalizedText/ThreadId and will fail outright if those columns don't
-# exist yet. 0002 and 0004 are safe to apply at any time (audit log and
-# search degrade gracefully if missing).
+# exist yet. 0002, 0004 and 0005 are safe to apply at any time (audit
+# log, search and the topic write-back all degrade gracefully if
+# missing).
 
 set -euo pipefail
 

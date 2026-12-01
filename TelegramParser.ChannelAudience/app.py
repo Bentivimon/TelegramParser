@@ -1,4 +1,5 @@
-import os, re, time
+import os, re, time, uuid, io
+from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -7,23 +8,40 @@ import networkx as nx
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.decomposition import NMF
 from sqlalchemy import create_engine
-from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
+from fastapi import Depends, FastAPI, BackgroundTasks, Header, HTTPException
 from fastapi.responses import FileResponse
 import matplotlib
 from fastapi.middleware.cors import CORSMiddleware
+
+import analytics_provenance
+import analytics_topics
+import analytics_transfer
 
 matplotlib.use("Agg")
 
 app = FastAPI()
 OUTPUT_DIR = "./srv/telegram_analysis"
+# Z1-OFFLINE-FIRST / CORS: this is a server-to-server analytics API (called
+# by management-app's run_data_analysis_async(), never from a browser) -
+# allow_origins=["*"] + allow_credentials=True was also invalid per the CORS
+# spec (browsers ignore a wildcard origin when credentials are allowed).
+# ANALYTICS_CORS_ORIGINS (comma-separated) is empty by default, i.e. no
+# browser origin is trusted at all; set it only if a real browser-based
+# caller is ever added.
+_cors_origins = [o.strip() for o in os.getenv("ANALYTICS_CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # які джерела дозволені
-    allow_credentials=True,
-    allow_methods=["*"],            # GET, POST, PUT, DELETE...
-    allow_headers=["*"],            # всі заголовки
+    allow_origins=_cors_origins,
+    allow_credentials=bool(_cors_origins),
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
-API_TOKEN = "***REMOVED***"
+# Z1-SECRETS: read from the environment (see ../.env.example /
+# docker-compose.yml), not hardcoded. Shared with Detection's own
+# API_TOKEN - both analytics services trust the same token today (no
+# per-service distinction yet, same gap as management-app's single-API-key
+# model - see docs/security_policy.md).
+API_TOKEN = os.environ["ANALYTICS_API_TOKEN"]
 
 def get_pg_connection_string() -> str:
     host = os.getenv("POSTGRES_HOST", "localhost")
@@ -182,12 +200,12 @@ def tokenize_ua_ru(text: str):
         out.append(t)
     return out
 
-def load_data_from_pg() -> pd.DataFrame:
-    query = """
-    SELECT "ChannelUserName","PostId","CommentId","CommentDate","CommentText","SenderId","Country"
-    FROM "Comments";
-    """
-    df = pd.read_sql(query, engine)
+def _postprocess_comments_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Shared cleanup for a raw Comments-shaped dataframe, regardless of
+    whether it came straight from Postgres (load_data_from_pg()) or from a
+    decrypted Z1-OFFLINE-DMZ transfer file (load_data()) - both paths must
+    produce an identical shape for the rest of run_analysis() to not care
+    which one was used."""
     required = {"ChannelUserName","PostId","CommentId","CommentDate","CommentText","SenderId"}
     missing = required - set(df.columns)
     if missing:
@@ -200,6 +218,47 @@ def load_data_from_pg() -> pd.DataFrame:
     df["PostId"] = df["PostId"].astype(str)
     df["thread_id"] = df["ChannelUserName"] + "::" + df["PostId"]
     return df
+
+def load_data_from_pg() -> pd.DataFrame:
+    query = """
+    SELECT "Id","ChannelUserName","PostId","CommentId","CommentDate","CommentText","SenderId","Country","CollectionId"
+    FROM "Comments";
+    """  # CollectionId included so write_provenance_manifest() can link this
+    # run's output back to the collection run(s) that produced the data
+    # (Z1-CHAIN-OF-CUSTODY's RAW -> ANALYTICS link - see analytics_provenance.py).
+    # Id included so analytics_topics.write_topic_assignments() can point
+    # "Comments"."TopicId" at the exact row this topic label came from.
+    df = pd.read_sql(query, engine)
+    return _postprocess_comments_df(df)
+
+def load_data(input_path: str | None = None) -> tuple[pd.DataFrame, str]:
+    """Z1-OFFLINE-DMZ: if input_path is a transfer file written by
+    TelegramParser.ServerPy/analytics_transfer.py (management-app),
+    decrypt and read it instead of querying Postgres directly - this is
+    what lets this service run with no network route to the collection
+    tier at all (see docker-compose.yml's analytics_net /
+    docs/security_policy.md's "Offline-first / DMZ separation"). A plain
+    (unencrypted) CSV at input_path is also accepted, read as-is, for
+    local/manual use without the transfer mechanism. With no input_path
+    (or a path that doesn't exist), falls back to load_data_from_pg() -
+    the original behaviour, for any deployment that hasn't adopted the
+    DMZ network split yet.
+
+    Returns (df, mode) where mode is "transfer" | "csv" | "postgres", so
+    callers (run_analysis()) can record which path was actually used -
+    same spirit as CommentsRepository.search()'s "indexed"/"fallback"
+    mode reporting.
+    """
+    if input_path and os.path.exists(input_path):
+        if analytics_transfer.is_encrypted_transfer_file(input_path):
+            plaintext = analytics_transfer.read_snapshot_bytes(input_path)
+            df = pd.read_csv(io.BytesIO(plaintext))
+            mode = "transfer"
+        else:
+            df = pd.read_csv(input_path)
+            mode = "csv"
+        return _postprocess_comments_df(df), mode
+    return load_data_from_pg(), "postgres"
 
 def build_channel_topic_timeseries(df: pd.DataFrame, topic: np.ndarray, freq: str = "h"):
     d = df[["ChannelUserName", "CommentDate", "SenderId"]].copy()
@@ -419,10 +478,10 @@ def bridge_users_for_event(df, topic_labels, lead, follow, topic_id, lag_hours, 
     return out
 
 # --- основний пайплайн ---
-def run_analysis(folder: str):
+def run_analysis(folder: str, input_path: str | None = None):
     os.makedirs(folder, exist_ok=True)
     try:
-        df = load_data_from_pg()
+        df, data_source_mode = load_data(input_path)
 
         # Overlaps
         overlaps_df = channel_overlap_metrics(df)
@@ -468,9 +527,18 @@ def run_analysis(folder: str):
         brokers_df.to_csv(f"{folder}/user_brokers.csv", index=False)
 
         # Topics + transfers
+        analysis_run_id = str(uuid.uuid4())
         topic2, topic_keywords2 = topic_model_nmf_better(df)
         topics_df2 = pd.DataFrame({"topic_id": range(len(topic_keywords2)), "keywords": topic_keywords2})
         topics_df2.to_csv(f"{folder}/topics_better.csv", index=False)
+        # Z3 TF-IDF/NMF persistence (checklist Z3's "keywords/topics" line -
+        # see analytics_topics.py's module docstring). Best-effort: logs and
+        # continues if sql/migrations/0005_topics.sql hasn't been applied.
+        analytics_topics.write_topic_assignments(
+            engine, df, topic2, topic_keywords2,
+            analysis_run_id=analysis_run_id,
+            created_utc_iso=datetime.now(timezone.utc).isoformat(),
+        )
         series, times = build_channel_topic_timeseries(df, topic2)
         transfer_df = find_transfer_events(series, topic_keywords2)
         transfer_df.to_csv(f"{folder}/narrative_transfer_events.csv", index=False)
@@ -536,6 +604,11 @@ def run_analysis(folder: str):
             plt.savefig(f"{folder}/transfer_graph.png")
             plt.close()
 
+        analytics_provenance.write_provenance_manifest(
+            folder, df, actor="management-app-trigger", operation="analyze", run_id=analysis_run_id,
+            source_mode=data_source_mode,
+        )
+
         with open(f"{folder}/done.txt", "w") as f:
             f.write("finished")
     except Exception as e:
@@ -545,32 +618,51 @@ def run_analysis(folder: str):
 
 
 # --- REST endpoints ---
-def check_token(api_token: str | None):
+# Z1-RBAC-ish / previously dead code: check_token() existed but was never
+# actually applied to any route below (see SECURITY.md's known-gaps list
+# before this fix) - it is now a real FastAPI dependency, reading the
+# ApiToken header itself instead of relying on a caller to pass it in.
+async def check_token(api_token: str | None = Header(default=None, alias="ApiToken")) -> None:
     if api_token is None:
         raise HTTPException(status_code=401, detail="Missing ApiToken header")
     if api_token != API_TOKEN:
         raise HTTPException(status_code=403, detail="Invalid ApiToken")
 
 @app.post("/analyze")
-def analyze(background_tasks: BackgroundTasks):
+def analyze(background_tasks: BackgroundTasks, input_path: str | None = None,
+            _: None = Depends(check_token)):
+    # Z1-OFFLINE-DMZ: input_path, when given, is a transfer file written by
+    # TelegramParser.ServerPy/analytics_transfer.py (management-app) under
+    # the shared ANALYTICS_TRANSFER_ROOT mount - see load_data() above and
+    # docker-compose.yml's analytics_net. With no input_path, falls back to
+    # querying Postgres directly, as before this feature existed.
     folder_name=str(int(time.time()))
     folder_path=os.path.join(OUTPUT_DIR,folder_name)
-    background_tasks.add_task(run_analysis,folder_path)
+    background_tasks.add_task(run_analysis,folder_path,input_path)
+    analytics_provenance.log_access("analyze_trigger", folder_name, "success")
     return {"folder":folder_name,"status":"queued"}
 
 @app.get("/results")
-def list_latest_results():
+def list_latest_results(_: None = Depends(check_token)):
     folders=sorted(os.listdir(OUTPUT_DIR))
-    if not folders: return {"error":"no results yet"}
+    if not folders:
+        analytics_provenance.log_access("list_results", None, "error", "no results yet")
+        return {"error":"no results yet"}
     latest=folders[-1]; path=os.path.join(OUTPUT_DIR,latest)
+    analytics_provenance.log_access("list_results", latest, "success")
     return {"folder":latest,"files":os.listdir(path)}
 
 @app.get("/results/{filename}")
-def get_file(filename: str):
+def get_file(filename: str, _: None = Depends(check_token)):
     folders=sorted(os.listdir(OUTPUT_DIR))
-    if not folders: return {"error":"no results yet"}
+    if not folders:
+        analytics_provenance.log_access("download_result", filename, "error", "no results yet")
+        return {"error":"no results yet"}
     latest=folders[-1]; path=os.path.join(OUTPUT_DIR,latest,filename)
-    if os.path.exists(path): return FileResponse(path)
+    if os.path.exists(path):
+        analytics_provenance.log_access("download_result", f"{latest}/{filename}", "success")
+        return FileResponse(path)
+    analytics_provenance.log_access("download_result", f"{latest}/{filename}", "error", "file not found")
     return {"error":"file not found"}
 
 if __name__=="__main__":

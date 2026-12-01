@@ -1,6 +1,9 @@
-from fastapi import FastAPI, APIRouter, Depends, Header, HTTPException, Response
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, Response
 import asyncio
 import logging
+import os
+
+import rbac
 from datetime import datetime, timezone
 from db import async_session
 from services import UnitOfWork
@@ -28,17 +31,18 @@ class ExportCommentsRequest(BaseModel):
     senderIds: List[int]
     country: str  # "UK", "RU", "Both"
 
-# ===== API KEY =====
-API_KEY = "***REMOVED***"
-
-# Z1-AUDIT-ACCESS: there is currently one shared API key, so every caller is
-# attributed to this one constant actor - this is a known gap (no real RBAC/
-# per-user identity yet), not an oversight. See docs/security_policy.md.
-AUDIT_ACTOR = "api-key"
-
-async def verify_api_key(x_api_key: str = Header(...)):
-    if x_api_key != API_KEY:
-        raise HTTPException(status_code=403, detail="Forbidden")
+# ===== API KEY / RBAC =====
+# Z1-SECRETS: the single legacy key is still read from the environment
+# here (see .env.example / docker-compose.yml) purely so startup fails
+# loudly and immediately if access control is unconfigured altogether,
+# rather than silently starting a server where every request gets 403.
+# rbac.py is what actually authenticates/authorizes requests now - see
+# its module docstring for the MANAGEMENT_API_KEYS registry format and
+# the legacy single-key fallback it still supports.
+if not os.environ.get("MANAGEMENT_API_KEYS") and not os.environ.get("MANAGEMENT_API_KEY"):
+    raise RuntimeError(
+        "neither MANAGEMENT_API_KEYS nor MANAGEMENT_API_KEY is set - see .env.example"
+    )
 
 # ===== FASTAPI APP =====
 stop_event = asyncio.Event()
@@ -64,7 +68,7 @@ app = FastAPI(lifespan=lifespan)
 router = APIRouter(
     prefix="/api/telegram",
     tags=["Telegram"],
-    dependencies=[Depends(verify_api_key)]
+    dependencies=[Depends(rbac.get_identity)]
 )
 
 queue = StatisticsUpdateQueue()
@@ -82,9 +86,12 @@ async def get_management_service():
         yield TelegramManagementService(uow, auth_manager, queue, data_analysis_urls, logger)
 
 @router.get("/stats/senders")
-async def get_sender_cross_country_statistics(service: TelegramManagementService = Depends(get_management_service)):
+async def get_sender_cross_country_statistics(
+    service: TelegramManagementService = Depends(get_management_service),
+    identity: rbac.Identity = Depends(rbac.require_permission("stats_query")),
+):
     result = await service.get_sender_cross_country_statistics()
-    await service.audit(AUDIT_ACTOR, "stats_query", "senders", "success", f"rows={len(result)}")
+    await service.audit(identity.actor, "stats_query", "senders", "success", f"rows={len(result)}")
     return result
 
 @router.get("/stats/senders/{sender_id}/comments")
@@ -92,17 +99,21 @@ async def get_comments_by_sender(
     sender_id: int,
     country: str | None = None,
     order: str = "asc",
-    service: TelegramManagementService = Depends(get_management_service)
+    service: TelegramManagementService = Depends(get_management_service),
+    identity: rbac.Identity = Depends(rbac.require_permission("stats_query")),
 ):
     result = await service.get_comments_by_sender(sender_id, country, order)
-    await service.audit(AUDIT_ACTOR, "stats_query", f"sender_id={sender_id}", "success", f"rows={len(result)}")
+    await service.audit(identity.actor, "stats_query", f"sender_id={sender_id}", "success", f"rows={len(result)}")
     return result
 
 @router.post("/comments/export_excel")
-async def export_comments_excel(req: ExportCommentsRequest,
-                                service: TelegramManagementService = Depends(get_management_service)):
+async def export_comments_excel(
+    req: ExportCommentsRequest,
+    service: TelegramManagementService = Depends(get_management_service),
+    identity: rbac.Identity = Depends(rbac.require_permission("export_excel")),
+):
     comments = await service.get_comments_for_senders(req.senderIds, req.country)
-    await service.audit(AUDIT_ACTOR, "export_excel", f"country={req.country} senders={len(req.senderIds)}",
+    await service.audit(identity.actor, "export_excel", f"country={req.country} senders={len(req.senderIds)}",
                          "success", f"rows={len(comments)}")
 
     wb = Workbook()
@@ -165,7 +176,8 @@ async def search_comments(
     date_to: str | None = None,
     limit: int = 50,
     offset: int = 0,
-    service: TelegramManagementService = Depends(get_management_service)
+    service: TelegramManagementService = Depends(get_management_service),
+    identity: rbac.Identity = Depends(rbac.require_permission("search")),
 ):
     parsed_from = _parse_search_date(date_from, "date_from")
     parsed_to = _parse_search_date(date_to, "date_to")
@@ -173,7 +185,7 @@ async def search_comments(
     results, mode = await service.search_comments(
         q, country, language, sender_id, channel, parsed_from, parsed_to, limit, offset)
     detail = f"q={q!r} country={country} language={language} mode={mode} rows={len(results)}"
-    await service.audit(AUDIT_ACTOR, "search", channel or "*", "success", detail)
+    await service.audit(identity.actor, "search", channel or "*", "success", detail)
     return {"results": results, "mode": mode, "count": len(results), "limit": limit, "offset": offset}
 
 @router.get("/comments/search/export")
@@ -186,7 +198,8 @@ async def export_search_comments(
     channel: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
-    service: TelegramManagementService = Depends(get_management_service)
+    service: TelegramManagementService = Depends(get_management_service),
+    identity: rbac.Identity = Depends(rbac.require_permission("export_search")),
 ):
     if format not in ("csv", "jsonl", "xlsx"):
         raise HTTPException(status_code=400, detail=f"unsupported format: {format!r} (use csv, jsonl or xlsx)")
@@ -195,14 +208,14 @@ async def export_search_comments(
     try:
         write_result, mode = await service.export_search_results(
             q, country, language, sender_id, channel, parsed_from, parsed_to,
-            format, MAX_SEARCH_EXPORT_ROWS, actor=AUDIT_ACTOR)
+            format, MAX_SEARCH_EXPORT_ROWS, actor=identity.actor)
     except Exception as ex:
-        await service.audit(AUDIT_ACTOR, "export_search", channel or "*", "error",
+        await service.audit(identity.actor, "export_search", channel or "*", "error",
                              f"q={q!r} format={format} error={ex}")
         raise
 
     detail = f"q={q!r} country={country} language={language} mode={mode} format={format} rows={write_result.row_count} export_id={write_result.export_id}"
-    await service.audit(AUDIT_ACTOR, "export_search", channel or "*", "success", detail)
+    await service.audit(identity.actor, "export_search", channel or "*", "success", detail)
 
     media_types = {
         "csv": "text/csv",
@@ -223,20 +236,23 @@ async def export_search_comments(
     )
 
 @router.get("/comments/channel/{channelId}")
-async def get_comments_for_post(channelId: str, sessionId: str, posts: int, comments: int, country: str,
-                                service: TelegramManagementService = Depends(get_management_service)):
+async def get_comments_for_post(
+    channelId: str, sessionId: str, posts: int, comments: int, country: str,
+    service: TelegramManagementService = Depends(get_management_service),
+    identity: rbac.Identity = Depends(rbac.require_permission("collect")),
+):
     detail = f"posts={posts} comments={comments} country={country}"
     try:
         result = await service.get_comments_async(sessionId, channelId, posts, comments, country)
     except Exception as ex:
-        await service.audit(AUDIT_ACTOR, "collect", channelId, "error", f"{detail} error={ex}")
+        await service.audit(identity.actor, "collect", channelId, "error", f"{detail} error={ex}")
         raise
-    await service.audit(AUDIT_ACTOR, "collect", channelId, "success", detail)
+    await service.audit(identity.actor, "collect", channelId, "success", detail)
     await queue.queue_update_async()
     return Response(content=result, media_type="text/csv")
 
 @router.post("/qr/start")
-async def start_qr(req: QRStartRequest):
+async def start_qr(req: QRStartRequest, identity: rbac.Identity = Depends(rbac.require_permission("qr_manage"))):
     session_id = auth_manager.create_service(req.app_id, req.app_hash)
     service = auth_manager.get_service(session_id)
 
@@ -250,21 +266,21 @@ async def start_qr(req: QRStartRequest):
     return {"sessionId": session_id, "qrLink": qr_url}
 
 @router.post("/qr/confirm")
-async def confirm_qr(req: ConfirmRequest):
+async def confirm_qr(req: ConfirmRequest, identity: rbac.Identity = Depends(rbac.require_permission("qr_manage"))):
     service = auth_manager.get_service(req.sessionId)
     if not service:
         return {"status": "error", "message": "Session not found"}
     return await service.confirm_qr()
 
 @router.post("/qr/check")
-async def check_qr(sessionId: str):
+async def check_qr(sessionId: str, identity: rbac.Identity = Depends(rbac.require_permission("qr_manage"))):
     service = auth_manager.get_service(sessionId)
     if not service:
         return {"status": "error", "message": "Session not found"}
     return await service.ensure_authorized()
 
 @router.post("/qr/password")
-async def qr_password(req: PasswordRequest):
+async def qr_password(req: PasswordRequest, identity: rbac.Identity = Depends(rbac.require_permission("qr_manage"))):
     service = auth_manager.get_service(req.sessionId)
     if not service:
         return {"status": "error", "message": "Session not found"}

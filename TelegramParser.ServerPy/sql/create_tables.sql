@@ -20,6 +20,22 @@ CREATE TABLE "CollectionRuns" (
 CREATE INDEX idx_collectionruns_channel ON "CollectionRuns" ("ChannelUserName");
 CREATE INDEX idx_collectionruns_started ON "CollectionRuns" ("StartedAtUtc");
 
+-- Z3 TF-IDF/NMF keywords/topics (see migrations/0005_topics.sql for the
+-- equivalent ALTER/CREATE against an existing database, and that file's
+-- header comment for why topic ids are per-run, not a stable taxonomy).
+-- Defined before "Comments" so that table's "TopicId" column can
+-- reference it directly.
+CREATE TABLE "Topics" (
+    "TopicId" BIGSERIAL PRIMARY KEY,
+    "AnalysisRunId" UUID NOT NULL,
+    "ChannelUserName" TEXT NOT NULL,
+    "TopicIndex" INTEGER NOT NULL,
+    "Keywords" TEXT NOT NULL,
+    "CreatedAtUtc" TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX idx_topics_run_channel ON "Topics" ("AnalysisRunId", "ChannelUserName");
+
 CREATE TABLE "Comments" (
     "Id" BIGSERIAL PRIMARY KEY,
     "ChannelUserName" TEXT NOT NULL,
@@ -35,6 +51,8 @@ CREATE TABLE "Comments" (
     "Language" TEXT NULL,
     "NormalizedText" TEXT NULL,
     "ThreadId" INTEGER NULL,
+    -- Z3 TF-IDF/NMF (see migrations/0005_topics.sql).
+    "TopicId" BIGINT NULL REFERENCES "Topics" ("TopicId") ON DELETE SET NULL,
     -- Z3-D31-SEARCH (see migrations/0004_search_index.sql for the
     -- equivalent ALTER TABLE against an existing database, and that
     -- file's header comment for why 'simple' config was chosen).
@@ -48,6 +66,7 @@ CREATE INDEX idx_comments_date ON "Comments" ("CommentDate");
 CREATE INDEX idx_comments_collection_id ON "Comments" ("CollectionId");
 CREATE INDEX idx_comments_language ON "Comments" ("Language");
 CREATE INDEX idx_comments_thread_id ON "Comments" ("ThreadId");
+CREATE INDEX idx_comments_topic_id ON "Comments" ("TopicId");
 CREATE INDEX idx_comments_search_vector ON "Comments" USING GIN ("SearchVector");
 CREATE INDEX idx_comments_channel ON "Comments" ("ChannelUserName");
 

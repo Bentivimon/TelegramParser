@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import io
+import os
 import aiohttp
 from telethon.tl.types import Channel, Message
 from sqlalchemy import Column, BigInteger, Integer, Text, DateTime
@@ -10,10 +11,12 @@ from typing import List
 import time
 import datetime as dt
 import raw_storage
+import metadata_validation
 import language_id
 import text_normalize
 import search_query
 import export_catalog
+import analytics_transfer
 Base = declarative_base()
 
 class CommentEntity(Base):
@@ -135,6 +138,23 @@ class TelegramManagementService:
                         collection_id, channel_username, country, posts_count, comments_count, raw_rows)
                 except raw_storage.RawStorageError as ex:
                     self._logger.error("Failed to write RAW artifact for %s: %s", collection_id, ex)
+
+                # Z2-P2-METADATA: required-field validation against the
+                # same raw_rows just written to RAW/WORM - see
+                # metadata_validation.py / docs/metadata_registry.md.
+                # Written into the same per-collection directory as the
+                # RAW manifest, never blocking collection on a logging
+                # failure.
+                try:
+                    validation_summary = metadata_validation.validate_rows(raw_rows)
+                    metadata_validation.write_validation_manifest(
+                        raw_storage.RAW_STORAGE_ROOT / collection_id, validation_summary, actor="telegram-collection")
+                    if validation_summary.invalid_count > 0:
+                        self._logger.warning(
+                            "Collection %s: %d/%d rows failed required-field validation (see metadata_validation.json)",
+                            collection_id, validation_summary.invalid_count, validation_summary.total)
+                except Exception as ex:
+                    self._logger.error("Metadata validation failed for %s: %s", collection_id, ex)
 
             if collection_id is not None:
                 try:
@@ -283,14 +303,47 @@ class TelegramManagementService:
             self._logger.warning("No data analysis URLs configured.")
             return
 
+        # Z1-OFFLINE-DMZ: write one encrypted transfer snapshot of
+        # "Comments" and hand every analytics URL the same input_path,
+        # instead of letting each analytics service query Postgres
+        # directly over the network (see analytics_transfer.py's module
+        # docstring and docs/security_policy.md's "Offline-first / DMZ
+        # separation"). This is a hard requirement, not a
+        # degrade-gracefully-if-missing one: with docker-compose.yml's
+        # analytics_net split, the analytics services have no route to
+        # postgres at all any more, so silently falling back to the old
+        # "POST with no input_path" behaviour here would just make them
+        # fail instead - see that module's write_snapshot() docstring for
+        # why this is treated like the other required secrets
+        # (MANAGEMENT_API_KEY, ANALYTICS_API_TOKEN) rather than like a
+        # not-yet-applied migration.
+        try:
+            comments = await self._unit_of_work.comments.get_all()
+            manifest = analytics_transfer.write_snapshot(comments, actor="management-app-trigger")
+            transfer_path = str(analytics_transfer.TRANSFER_ROOT / manifest["data_file"])
+        except Exception as ex:
+            self._logger.error(
+                "Failed to build the Z1-OFFLINE-DMZ analytics transfer snapshot "
+                "(check ANALYTICS_TRANSFER_KEY) - skipping this analysis trigger "
+                "entirely rather than falling back to direct DB access from the "
+                "analytics services: %s", ex,
+            )
+            return
+
         async with aiohttp.ClientSession() as session:
-            headers = {"ApiToken": "***REMOVED***"}
+            # Z1-SECRETS: found hardcoded during the Z1-CHAIN-OF-CUSTODY/
+            # Z1-AUDIT-ACCESS pass over the analytics services - this was
+            # missed in the original app.py-only Z1-SECRETS sweep. Same
+            # value, now read from the environment like everywhere else
+            # (see .env.example / docker-compose.yml).
+            headers = {"ApiToken": os.environ["ANALYTICS_API_TOKEN"]}
             for url in self._data_analysis_urls:
                 if not url.strip():
                     continue
                 try:
                     analyze_url = f"{url.rstrip('/')}/analyze"
-                    async with session.post(analyze_url, json={}, headers=headers) as resp:
+                    params = {"input_path": transfer_path}
+                    async with session.post(analyze_url, params=params, json={}, headers=headers) as resp:
                         if resp.status != 200:
                             self._logger.warning("Data analysis POST to %s returned %s", analyze_url, resp.status)
                         else:

@@ -15,15 +15,24 @@ browsing on GitHub.
   Postgres. Owns authorization (QR login, 2FA), comment collection, and a
   background `StatisticsUpdateWorker` fed by an in-process `asyncio.Queue`.
 - **`channel-audience-app`** / **`detection-app`** - independent FastAPI
-  analytics microservices, each with their own Postgres access, triggered
-  via `POST /analyze` from `management-app`. `channel-audience-app` does
-  topic modelling (NMF) and network/community analysis; `detection-app`
-  does coordinated-comment detection (rule-based heuristics + a trained
-  ML classifier, weak-labelled).
-- **`postgres`** - single instance, database `telegram`, shared by all
-  three Python services; table `Comments` is the central store, with
-  `SenderCrossCountryStatistics` as a derived/aggregated table refreshed by
-  a Postgres function (`update_sender_cross_country_statistics()`).
+  analytics microservices, triggered via `POST /analyze` from
+  `management-app`. `channel-audience-app` does topic modelling (NMF) and
+  network/community analysis; `detection-app` does coordinated-comment
+  detection (rule-based heuristics + a trained ML classifier,
+  weak-labelled). Z1-OFFLINE-DMZ: as of the `collection_net`/
+  `analytics_net` split in `docker-compose.yml`, neither has a network
+  route to `postgres` by default any more - `management-app` instead
+  hands each one an encrypted snapshot file via a one-way bind-mount
+  (`TelegramParser.ServerPy/analytics_transfer.py`); each still has code
+  that *can* query Postgres directly (kept for non-DMZ/local-dev
+  deployments that re-attach them to `collection_net`), it just has
+  nothing to reach by default. See `docs/security_policy.md`'s
+  "Offline-first / DMZ separation" section for the full picture.
+- **`postgres`** - single instance, database `telegram`, on
+  `collection_net` only (see above). Table `Comments` is the central
+  store, with `SenderCrossCountryStatistics` as a derived/aggregated
+  table refreshed by a Postgres function
+  (`update_sender_cross_country_statistics()`).
 
 ## Authorization (QR login)
 

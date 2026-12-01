@@ -1,4 +1,4 @@
-import os, glob, re, time
+import os, glob, re, time, io
 from collections import defaultdict
 
 import numpy as np
@@ -8,8 +8,11 @@ from openpyxl.utils.datetime import to_excel
 from sqlalchemy import create_engine
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.model_selection import GroupShuffleSplit
-from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
+from fastapi import Depends, FastAPI, BackgroundTasks, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
+
+import analytics_provenance
+import analytics_transfer
 
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -66,14 +69,22 @@ def load_data_from_pg(table="Comments"):
 # FastAPI init
 # -----------------------------
 app = FastAPI()
+# Z1-OFFLINE-FIRST / CORS: server-to-server analytics API, never called
+# from a browser - see TelegramParser.ChannelAudience/app.py's identical
+# comment. allow_origins=["*"] + allow_credentials=True was also invalid
+# per the CORS spec.
+_cors_origins = [o.strip() for o in os.getenv("ANALYTICS_CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # які джерела дозволені
-    allow_credentials=True,
-    allow_methods=["*"],            # GET, POST, PUT, DELETE...
-    allow_headers=["*"],            # всі заголовки
+    allow_origins=_cors_origins,
+    allow_credentials=bool(_cors_origins),
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
-API_TOKEN = "***REMOVED***"
+# Z1-SECRETS: read from the environment (see ../.env.example /
+# docker-compose.yml), not hardcoded. Shared with ChannelAudience's own
+# API_TOKEN - see that file's comment and docs/security_policy.md.
+API_TOKEN = os.environ["ANALYTICS_API_TOKEN"]
 OUTPUT_DIR = "output"
 DENSE_MARK = "dense"
 CFG = {
@@ -93,11 +104,26 @@ def read_csv_robust(path: str, nrows: int | None = None) -> pd.DataFrame:
     seps = [",", ";", "\t"]
     last_err = None
 
+    # Z1-OFFLINE-DMZ: a transfer file written by
+    # TelegramParser.ServerPy/analytics_transfer.py (management-app) is
+    # encrypted at rest (see that module's docstring and
+    # docs/security_policy.md's "Offline-first / DMZ separation"). Decrypt
+    # it once up front and read from the plaintext bytes in memory instead
+    # of the path directly - any other input_path (a plain CSV, as before
+    # this feature existed) is read exactly as before, unaffected.
+    if analytics_transfer.is_encrypted_transfer_file(path):
+        plaintext = analytics_transfer.read_snapshot_bytes(path)
+    else:
+        plaintext = None
+
+    def _source():
+        return io.BytesIO(plaintext) if plaintext is not None else path
+
     for enc in encodings:
         for sep in seps:
             try:
                 df = pd.read_csv(
-                    path,
+                    _source(),
                     encoding=enc,
                     sep=sep,
                     engine="python",
@@ -114,7 +140,7 @@ def read_csv_robust(path: str, nrows: int | None = None) -> pd.DataFrame:
         for sep in seps:
             try:
                 df = pd.read_csv(
-                    path,
+                    _source(),
                     encoding=enc,
                     sep=sep,
                     engine="python",
@@ -429,9 +455,14 @@ def run_analysis(input_path: str, out_dir: str):
         # Stage 1: Load data
         if input_path and os.path.exists(input_path):
             df = read_csv_robust(input_path)
+            # Z1-OFFLINE-DMZ: distinguish a decrypted transfer file (the
+            # no-network-to-collection-tier path) from a plain manually
+            # supplied CSV, for the provenance manifest below.
+            data_source_mode = "transfer" if analytics_transfer.is_encrypted_transfer_file(input_path) else "csv"
         else:
             # Інакше читаємо напряму з Postgres
             df = load_data_from_pg("Comments")
+            data_source_mode = "postgres"
 
         df.to_csv(os.path.join(out_dir, "raw_loaded.csv"), index=False)
 
@@ -1610,6 +1641,14 @@ def run_analysis(input_path: str, out_dir: str):
         plt.savefig(os.path.join(out_dir, "Effect_of_candidate_pooling_stage_A.png"))
         plt.close()
 
+        # Z1-CHAIN-OF-CUSTODY: RAW -> ANALYTICS link - see
+        # analytics_provenance.py / TelegramParser.ChannelAudience/app.py's
+        # identical use of it.
+        analytics_provenance.write_provenance_manifest(
+            out_dir, df, actor="management-app-trigger", operation="analyze",
+            source_mode=data_source_mode,
+        )
+
         # Service marker
         with open(os.path.join(out_dir, "done.txt"), "w") as f:
             f.write("analysis complete")
@@ -1622,41 +1661,48 @@ def run_analysis(input_path: str, out_dir: str):
 # -----------------------------
 # REST endpoints
 # -----------------------------
-def check_token(api_token: str | None):
+async def check_token(api_token: str | None = Header(default=None, alias="ApiToken")) -> None:
     if api_token is None:
         raise HTTPException(status_code=401, detail="Missing ApiToken header")
     if api_token != API_TOKEN:
         raise HTTPException(status_code=403, detail="Invalid ApiToken")
 
 @app.post("/analyze")
-async def analyze(background_tasks: BackgroundTasks, input_path: str = None):
+async def analyze(background_tasks: BackgroundTasks, input_path: str = None, _: None = Depends(check_token)):
     if input_path is None:
         input_path = os.getenv("DATA_PATH", "data.csv")
     ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     out_dir = os.path.join(OUTPUT_DIR, ts)
     background_tasks.add_task(run_analysis, input_path, out_dir)
+    analytics_provenance.log_access("analyze_trigger", out_dir, "success")
     return {"status": "started", "output_dir": out_dir}
 
 @app.get("/results")
-async def list_results():
+async def list_results(_: None = Depends(check_token)):
     if not os.path.exists(OUTPUT_DIR):
+        analytics_provenance.log_access("list_results", None, "error", "no results")
         return {"status": "no results"}
     runs = sorted(os.listdir(OUTPUT_DIR))
     if not runs:
+        analytics_provenance.log_access("list_results", None, "error", "no results")
         return {"status": "no results"}
     latest = os.path.join(OUTPUT_DIR, runs[-1])
     files = os.listdir(latest)
+    analytics_provenance.log_access("list_results", runs[-1], "success")
     return {"latest_run": runs[-1], "files": files}
 
 @app.get("/results/{filename}")
-async def get_result(filename: str):
+async def get_result(filename: str, _: None = Depends(check_token)):
     runs = sorted(os.listdir(OUTPUT_DIR))
     if not runs:
+        analytics_provenance.log_access("download_result", filename, "error", "no results")
         return JSONResponse({"error": "no results"}, status_code=404)
     latest = os.path.join(OUTPUT_DIR, runs[-1])
     path = os.path.join(latest, filename)
     if not os.path.exists(path):
+        analytics_provenance.log_access("download_result", f"{runs[-1]}/{filename}", "error", "file not found")
         return JSONResponse({"error": "file not found"}, status_code=404)
+    analytics_provenance.log_access("download_result", f"{runs[-1]}/{filename}", "success")
     return FileResponse(path)
 
 if __name__=="__main__":

@@ -1,8 +1,29 @@
-from sqlalchemy import Column, Integer, BigInteger, Text, DateTime, Index, UniqueConstraint, Computed
+from sqlalchemy import Column, Integer, BigInteger, Text, DateTime, Index, UniqueConstraint, Computed, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID, TSVECTOR
 from sqlalchemy.ext.declarative import declarative_base
 
 Base = declarative_base()
+
+class Topic(Base):
+    """Z3 TF-IDF/NMF keywords, one row per (AnalysisRunId, TopicIndex).
+    Requires sql/migrations/0005_topics.sql. Topic ids/keywords are NOT a
+    stable taxonomy across runs - topic_model_nmf_better() re-fits fresh
+    every time ChannelAudience/Detection's /analyze runs, so TopicIndex=0
+    in one AnalysisRunId has no relationship to TopicIndex=0 in another.
+    Comments.TopicId always points at the most recent run that covered
+    that comment, not a durable category."""
+    __tablename__ = "Topics"
+
+    TopicId = Column(BigInteger, primary_key=True, autoincrement=True)
+    AnalysisRunId = Column(UUID(as_uuid=True), nullable=False)
+    ChannelUserName = Column(Text, nullable=False)
+    TopicIndex = Column(Integer, nullable=False)
+    Keywords = Column(Text, nullable=False)
+    CreatedAtUtc = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("idx_topics_run_channel", "AnalysisRunId", "ChannelUserName"),
+    )
 
 class Comment(Base):
     __tablename__ = "Comments"
@@ -24,6 +45,11 @@ class Comment(Base):
     Language = Column(Text, nullable=True)
     NormalizedText = Column(Text, nullable=True)
     ThreadId = Column(Integer, nullable=True)
+    # Z3 TF-IDF/NMF topic assignment, from the most recent analysis run that
+    # covered this comment (topic ids/keywords are not a stable taxonomy -
+    # see Topic's docstring and migrations/0005_topics.sql). NULL = not yet
+    # assigned, or migration 0005 not applied.
+    TopicId = Column(BigInteger, ForeignKey("Topics.TopicId", ondelete="SET NULL"), nullable=True)
     # Z3-D31-SEARCH. Requires sql/migrations/0004_search_index.sql. Marked
     # Computed() so SQLAlchemy never includes it in an INSERT/UPDATE (and
     # Postgres would reject that anyway, since it's a GENERATED ALWAYS AS
@@ -42,6 +68,7 @@ class Comment(Base):
         Index("idx_comments_collection_id", "CollectionId"),
         Index("idx_comments_language", "Language"),
         Index("idx_comments_thread_id", "ThreadId"),
+        Index("idx_comments_topic_id", "TopicId"),
         Index("idx_comments_search_vector", "SearchVector", postgresql_using="gin"),
         Index("idx_comments_channel", "ChannelUserName"),
     )

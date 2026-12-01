@@ -57,8 +57,13 @@ it again later (e.g. after adding a 5th migration) is safe.
 
 **If this is a brand-new database** (a fresh demo/test deployment, no
 existing data): apply `sql/create_tables.sql` once instead - it already
-includes every column/table/index from migrations 0001-0004, so none of
+includes every column/table/index from migrations 0001-0005, so none of
 the migration files need to be applied afterwards.
+
+Migration `0005_topics.sql` (TF-IDF/NMF topic persistence - see
+`docs/metadata_registry.md`'s "TF-IDF/NMF topic persistence" section) is,
+like 0004, safe to apply at any time: `TelegramParser.ChannelAudience`'s
+write-back degrades gracefully (logs a warning, no-op) if it is missing.
 
 Then bring up (or rebuild) the rest of the stack:
 
@@ -127,12 +132,47 @@ hoc lookups.
 
 ## Configuration
 
-All current configuration is via the environment block in
-`docker-compose.yml` (Postgres host/credentials) plus the `api_id`/`api_hash`
-supplied at login time through the UI/API - there is no `.env.example` yet
-(see `STAGE_1_RESULTS.md` / `SECURITY.md` for the plan to move the hardcoded
-`POSTGRES_PASSWORD` and the two hardcoded API keys in `app.py` out of
-source).
+Copy `.env.example` to `.env` and fill in real values before the first
+`docker compose up` - `docker-compose.yml`'s environment blocks read
+`POSTGRES_PASSWORD`, `MANAGEMENT_API_KEY`, `ANALYTICS_API_TOKEN`, and (see
+"Offline-first / DMZ network separation" below) `ANALYTICS_TRANSFER_KEY`
+from it; `MANAGEMENT_API_KEYS` (Z1-RBAC, per-key roles) is optional. See
+`.env.example`'s own comments for what each one is and, for
+`ANALYTICS_TRANSFER_KEY`, how to generate it. `api_id`/`api_hash` are
+supplied separately, at login time through the UI/API, not via `.env`.
+
+## Offline-first / DMZ network separation (Z1-OFFLINE-DMZ)
+
+`docker-compose.yml` splits services across two Docker networks instead
+of the single flat network every service used to share:
+`collection_net` (`postgres`, `management-app`) and `analytics_net`
+(`channel-audience-app`, `detection-app`, plus `management-app` and
+`client-app`, which both need to reach both tiers - see that file's
+comments for exactly why). `channel-audience-app` and `detection-app` are
+**not** on `collection_net`: they have no network route to `postgres` at
+all under this default topology, which is what makes "Test: analytics
+with no network [to the collection tier]" a real, checkable property
+rather than just a code path that happens to exist.
+
+Since the two analytics services can no longer reach `postgres` directly,
+`management-app` now queries `Comments` itself and hands them a one-way,
+encrypted snapshot file instead - see
+`TelegramParser.ServerPy/analytics_transfer.py`'s module docstring and
+`docs/security_policy.md`'s "Offline-first / DMZ separation" section for
+the full design and its honest limitations. **This requires
+`ANALYTICS_TRANSFER_KEY` to be set** (see "Configuration" above) - without
+it, `run_data_analysis_async()` logs an error and skips triggering
+analysis entirely each cycle, rather than silently falling back to direct
+DB access (which would just fail anyway, with no route to `postgres`).
+This is a code-only change - no SQL migration is needed for it.
+
+If upgrading an existing deployment: `docker compose up -d --build` after
+pulling this change recreates the two networks and re-attaches every
+service per the new topology automatically; no manual network surgery is
+required. Set `ANALYTICS_TRANSFER_KEY` in `.env` *before* that command, or
+the analytics services simply stop receiving new analysis runs (existing
+output and the UI otherwise keep working) until it is set and
+`management-app` is restarted.
 
 ## Known resource considerations
 

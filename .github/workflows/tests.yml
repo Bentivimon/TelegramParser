@@ -18,11 +18,17 @@ jobs:
 
       - name: Install test dependencies
         run: |
-          pip install pytest
-          # Full app deps are heavier (telethon, sklearn, etc.) and not all
-          # needed just to collect/run the current skipped stubs; install
-          # from ServerPy's requirements once real tests need them:
-          # pip install -r TelegramParser.ServerPy/requirements.txt
+          pip install "pytest==8.3.4"
+          # Real (non-skipped) tests now import across all three services'
+          # modules (rbac.py needs fastapi, export_catalog.py needs
+          # openpyxl, analytics_topics.py/analytics_transfer.py need
+          # pandas/sqlalchemy/cryptography, ...) - install every service's
+          # requirements.txt rather than tracking each test file's actual
+          # import set by hand.
+          pip install \
+            -r TelegramParser.ServerPy/requirements.txt \
+            -r TelegramParser.ChannelAudience/requirements.txt \
+            -r TelegramParser.Detection/requirements.txt
 
       - name: Run tests
         run: pytest tests/ -v

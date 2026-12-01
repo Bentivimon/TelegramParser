@@ -7,14 +7,34 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8010:8000"
+    networks:
+      # Z1-OFFLINE-DMZ: deliberately NOT on collection_net - this
+      # container has no route to `postgres` at all (see
+      # docs/security_policy.md's "Offline-first / DMZ separation").
+      # POSTGRES_* below are kept only so load_data_from_pg() still works
+      # for anyone who re-attaches this service to collection_net for a
+      # non-DMZ deployment - the default topology here never does.
+      - analytics_net
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB: telegram
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: 1234qwerty
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      ANALYTICS_API_TOKEN: ${ANALYTICS_API_TOKEN}
+      # Z1-AUDIT-ACCESS (analytics rule log, kept separate from
+      # management-app's AuditLog) - see analytics_provenance.py.
+      ANALYTICS_AUDIT_LOG: /app/audit/analytics_audit.jsonl
+      # Z1-OFFLINE-DMZ: decrypts the transfer snapshot management-app
+      # writes under /app/transfer below - see analytics_transfer.py and
+      # .env.example for how to generate this. Deliberately separate from
+      # every other credential in this file.
+      ANALYTICS_TRANSFER_KEY: ${ANALYTICS_TRANSFER_KEY}
     volumes:
       - ./output:/app/srv
+      - ./audit/channel-audience:/app/audit
+      # Read-only: only management-app writes here (analytics_transfer.py).
+      - ./analytics_transfer:/app/transfer:ro
 
   detection-app:
     build:
@@ -22,14 +42,23 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8020:8000"
+    networks:
+      # Z1-OFFLINE-DMZ: same isolation as channel-audience-app above -
+      # no route to `postgres`, see docs/security_policy.md.
+      - analytics_net
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB: telegram
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: 1234qwerty
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      ANALYTICS_API_TOKEN: ${ANALYTICS_API_TOKEN}
+      ANALYTICS_AUDIT_LOG: /app/audit/analytics_audit.jsonl
+      ANALYTICS_TRANSFER_KEY: ${ANALYTICS_TRANSFER_KEY}
     volumes:
       - ./output-detection:/app/output
+      - ./audit/detection:/app/audit
+      - ./analytics_transfer:/app/transfer:ro
 
   management-app:
     build:
@@ -37,17 +66,51 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8030:8000"
+    networks:
+      # Z1-OFFLINE-DMZ: the one service that bridges both tiers - it
+      # needs `postgres` (collection_net) and has to reach the two
+      # analytics services' /analyze (analytics_net). It is the only
+      # writer to the ./analytics_transfer mount below - see
+      # analytics_transfer.py and docs/security_policy.md.
+      - collection_net
+      - analytics_net
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB: telegram
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: 1234qwerty
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      MANAGEMENT_API_KEY: ${MANAGEMENT_API_KEY}
+      # Z1-SECRETS: management-app calls the two analytics services'
+      # /analyze with this token (telegram_management_service.py) -
+      # previously hardcoded there.
+      ANALYTICS_API_TOKEN: ${ANALYTICS_API_TOKEN}
+      # Z1-RBAC: optional - see .env.example. ${VAR:-} so an unset/absent
+      # MANAGEMENT_API_KEYS in .env comes through as an empty string
+      # rather than compose warning about an undefined variable; rbac.py
+      # treats an empty string the same as unset (falls back to the
+      # single-key/admin behaviour above).
+      MANAGEMENT_API_KEYS: ${MANAGEMENT_API_KEYS:-}
+      # Z1-OFFLINE-DMZ: encrypts the Comments snapshot written to
+      # ./analytics_transfer below before either analytics service ever
+      # sees it - see analytics_transfer.py and .env.example for how to
+      # generate this. Deliberately separate from every other credential
+      # above.
+      ANALYTICS_TRANSFER_KEY: ${ANALYTICS_TRANSFER_KEY}
     volumes:
       - ./output-management:/app/output
       - ./sessions:/app/sessions
       - ./raw_storage:/app/raw_storage
       - ./export_catalog:/app/export_catalog
+      # Z1-AUDIT-ANCHOR: checkpoint files anchoring the AuditLog hash
+      # chain tip (see audit_anchor.py) - a separate volume from the DB
+      # itself, so the anchor survives even if the postgres volume/data
+      # is rewritten. See write_anchor_checkpoint.py / verify_anchor_chain.py.
+      - ./audit_anchor:/app/audit_anchor
+      # Z1-OFFLINE-DMZ: the one-way collection-tier -> analytics-tier
+      # handoff - read-write here, read-only on both analytics services
+      # above. See analytics_transfer.py.
+      - ./analytics_transfer:/app/transfer
 
   client-app:   # новий сервіс для фронтенду
     build:
@@ -55,6 +118,17 @@ services:
       dockerfile: Dockerfile
     ports:
       - "5002:80"
+    networks:
+      # nginx.conf proxies /api/ to management-app (collection_net) and
+      # /analytics1//analytics2/ directly to the two analytics services
+      # (analytics_net) - this is the one other service that necessarily
+      # touches both tiers, since it is how a browser views analytics
+      # results at all. It never gives the analytics containers a route
+      # to postgres - see docs/security_policy.md's "Offline-first / DMZ
+      # separation" for why that is still an honest, if partial, reading
+      # of the checklist's isolation requirement.
+      - collection_net
+      - analytics_net
     depends_on:
       - management-app
       - channel-audience-app
@@ -64,14 +138,46 @@ services:
     image: postgres:15
     container_name: telegram_parser_db
     restart: always
+    networks:
+      - collection_net
     environment:
       POSTGRES_DB: telegram
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: 1234qwerty
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
       - "5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
+      # Z1-BACKUP: continuous WAL archiving, so a weekly pg_basebackup plus
+      # these archived segments together give point-in-time recovery
+      # ("daily incremental" in effect - continuous, not literally once a
+      # day) between full backups. See backup/README.md.
+      - ./backups/wal_archive:/wal_archive
+    # archive_mode/archive_command enable WAL archiving; wal_level=replica
+    # is the minimum archiving requires (it is already Postgres 15's
+    # default, set explicitly here so this config is self-contained).
+    # The `test ! -f ... &&` guard makes archive_command idempotent: if a
+    # segment was already archived (e.g. after a container restart),
+    # Postgres will not silently overwrite it. Given as a YAML list (not a
+    # plain string) so compose passes each item through verbatim - a
+    # string here would get word-split on the spaces inside
+    # archive_command's value before postgres ever saw it.
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=test ! -f /wal_archive/%f && cp %p /wal_archive/%f
 
 volumes:
   pg_data:
+
+networks:
+  # Z1-OFFLINE-DMZ: two separate Docker networks instead of the single
+  # flat default network every service used to share - see
+  # docs/security_policy.md's "Offline-first / DMZ separation" for what
+  # this does and does not fully satisfy against the checklist's wording.
+  collection_net: {}
+  analytics_net: {}

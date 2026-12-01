@@ -65,6 +65,10 @@ nunit-*.xml
 /sessions
 /raw_storage
 /export_catalog
+/backups
+/audit_anchor
+/audit
+/analytics_transfer
 
 # Logs
 logs
@@ -96,6 +100,11 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# Local venv(s) used to run pytest/the demo scripts directly on the host
+# (e.g. `python -m venv .venv-tests`) - hundreds of MB of installed
+# packages, never meant to be tracked.
+.venv*/
+
 # Ad-hoc scratch files created directly in the repo root during manual
 # testing/debugging (DB dumps, one-off psql query files, throwaway
 # search-result exports) - never meant to be tracked; real scraped
@@ -104,4 +113,11 @@ __pycache__/
 /*.sql
 /*.csv
 /*.xlsx
+
+# Z1-SECRETS: never commit real secrets. Any .env file anywhere in the
+# repo is ignored by default; .env.example files are the committed
+# placeholder templates and are explicitly re-included below.
+.env
+.env.*
+!.env.example
 
