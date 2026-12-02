@@ -9,9 +9,11 @@ this repository is being built against.
 
 ## Authors
 
-Мельник Назар (основний технічний виконавець) and contributors - see
-[`AUTHORS.md`](AUTHORS.md) and [`CITATION.cff`](CITATION.cff) for full
-attribution (currently a draft, pending a few confirmations).
+Мельник Назар (основний технічний виконавець), Забчук Вадим
+([@Flikmrx](https://github.com/Flikmrx)) and Пойдич Владислав
+([@Apobbot](https://github.com/Apobbot)) - see [`AUTHORS.md`](AUTHORS.md) and
+[`CITATION.cff`](CITATION.cff) for full attribution (currently a draft,
+pending a few confirmations).
 
 ## What this is
 

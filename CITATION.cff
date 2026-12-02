@@ -1,7 +1,6 @@
-# This CITATION.cff is a DRAFT. Affiliation/ORCID for Забчук and Пойдич,
-# and given-name/affiliation for Забчук, are not yet confirmed - placeholders
-# marked TODO below. Fill them in and remove this comment before the
-# v1.0.0-stage1-2026 release.
+# This CITATION.cff is a DRAFT. Affiliation/ORCID for all three authors
+# below are not yet confirmed - placeholders marked TODO below. Fill them in
+# and remove this comment before the v1.0.0-stage1-2026 release.
 cff-version: 1.2.0
 message: "If you use this software or its results, please cite it as below."
 title: "TelegramParser"
@@ -15,10 +14,14 @@ authors:
     given-names: "Назар"
     # role: main technical executor (per checklist)
   - family-names: "Забчук"
-    given-names: "TODO"  # per checklist: "Забчук Вадим" contributed to З1 ТЗ - confirm
+    given-names: "Вадим"  # confirmed 2026-12-02
+    alias: "Flikmrx"
+    website: "https://github.com/Flikmrx"
     # affiliation: "TODO"
   - family-names: "Пойдич"
     given-names: "Владислав"  # confirmed 2026-11-30
+    alias: "Apobbot"
+    website: "https://github.com/Apobbot"
     # affiliation: "TODO"
 license: Apache-2.0
 repository-code: "https://github.com/Bentivimon/TelegramParser"

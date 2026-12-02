@@ -337,14 +337,41 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
   not validated for a genuinely separate multi-host deployment) and
   `docs/installation.md` for the required upgrade step.
 
+### Added
+- Repository published publicly on GitHub (`Bentivimon/TelegramParser`),
+  per the project ТЗ's open-science requirement that source code be
+  released under Apache-2.0 (`LICENSE` was already in place). Before
+  publishing: ran `gitleaks` over the full history, found the old
+  hardcoded `API_TOKEN`/`API_KEY` values (`TelegramParser.*/app.py`,
+  `telegram_management_service.py`, `telegramparser.client/.env` and
+  `.../Analytics.jsx`, plus the ancestor .NET `appsettings.json`) still
+  present as far back as the original .NET-to-Python migration commit -
+  confirmed both values are dead/unused (the live stack has run on
+  separately-generated `.env` secrets since the Z1-SECRETS hardening
+  work above), then used `git filter-repo --replace-text` to scrub both
+  values from every commit/branch (not just delete the one `.env` path,
+  since the same values were hardcoded in several *currently-tracked*
+  files too) and `--path telegramparser.client/.env --invert-paths` to
+  drop that file from history entirely, force-pushed the rewritten
+  history, and re-ran `gitleaks` to confirm only known-fake test
+  fixtures (`docs/manual_test_plan.md`'s example RBAC keys) remained.
+  The repo was briefly public before this cleanup was verified (caught
+  and reverted to private same-day) - treat the two scrubbed values as
+  permanently compromised regardless (not re-added anywhere; they were
+  already unused).
+- Confirmed GitHub handles for the two co-authors named in
+  `AUTHORS.md`/`CITATION.cff`: Забчук Вадим ([@Flikmrx](https://github.com/Flikmrx))
+  and Пойдич Владислав ([@Apobbot](https://github.com/Apobbot)) - added
+  to `AUTHORS.md`, `CITATION.cff` (as `alias`/`website`), and
+  `README.md`'s Authors section. Role/affiliation for both still TODO.
+
 ### Known not yet implemented
 See [`STAGE_1_RESULTS.md`](STAGE_1_RESULTS.md) and [`SECURITY.md`](SECURITY.md)
 for the current gap list (RBAC for the two analytics services, scheduling
 and off-host copying of the audit-anchor checkpoints, true OS-level WORM
 immutability, a genuinely multi-host/air-gapped offline-first deployment
 (today's split is single-host, see docs/security_policy.md),
-ANALYTICS_TRANSFER_KEY rotation/distribution, secret rotation and removing
-`telegramparser.client/.env` from git history, message "typing"/content-type classification, the 100k-message search-latency benchmark, reproducible П1-П3/D3.1 test runs).
+ANALYTICS_TRANSFER_KEY rotation/distribution, message "typing"/content-type classification, the 100k-message search-latency benchmark, reproducible П1-П3/D3.1 test runs).
 
 ## Recommended first tag
 

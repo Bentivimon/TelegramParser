@@ -6,11 +6,11 @@ the TODOs there).
 
 ## Authors
 
-| Name | Role | Notes |
-|---|---|---|
-| Мельник Назар | Основний технічний виконавець | |
-| Забчук (ім'я уточнюється) | Залучений за ТЗ до вимоги З1 | per checklist; confirm given name, affiliation, and whether role = author or ТЗ-contributor only |
-| Пойдич Владислав | Уточнюється | given name confirmed 2026-11-30; affiliation still to confirm |
+| Name | Role | GitHub | Notes |
+|---|---|---|---|
+| Мельник Назар | Основний технічний виконавець | | |
+| Забчук Вадим | Керівник НДР (per ТЗ: доктор філософії, викладач кафедри комп'ютерних наук) | [@Flikmrx](https://github.com/Flikmrx) | given name and GitHub confirmed 2026-12-02; affiliation still to confirm |
+| Пойдич Владислав | Уточнюється (not listed among the НДР's own executors in the project ТЗ - role to confirm) | [@Apobbot](https://github.com/Apobbot) | given name confirmed 2026-11-30; GitHub confirmed 2026-12-02; affiliation still to confirm |
 
 ## Also mentioned in the project's ТЗ (not yet confirmed as release authors)
 
