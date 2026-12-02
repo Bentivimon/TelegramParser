@@ -17,6 +17,7 @@ import text_normalize
 import search_query
 import export_catalog
 import analytics_transfer
+import analytics_topics_writeback
 Base = declarative_base()
 
 class CommentEntity(Base):
@@ -340,16 +341,104 @@ class TelegramManagementService:
             for url in self._data_analysis_urls:
                 if not url.strip():
                     continue
+                base_url = url.rstrip("/")
                 try:
-                    analyze_url = f"{url.rstrip('/')}/analyze"
+                    analyze_url = f"{base_url}/analyze"
                     params = {"input_path": transfer_path}
                     async with session.post(analyze_url, params=params, json={}, headers=headers) as resp:
                         if resp.status != 200:
                             self._logger.warning("Data analysis POST to %s returned %s", analyze_url, resp.status)
-                        else:
-                            self._logger.info("Data analysis POST to %s succeeded.", analyze_url)
+                            continue
+                        self._logger.info("Data analysis POST to %s succeeded.", analyze_url)
                 except Exception as ex:
                     self._logger.error("Failed to POST data analysis request to %s: %s", url, ex)
+                    continue
+
+                # Z3-TOPIC-WRITEBACK: /analyze only queues run_analysis() as
+                # a FastAPI BackgroundTask, so the 200 above means "accepted",
+                # not "finished" - poll /results for done.txt/error.log
+                # before trying to fetch topic_assignments.json (written by
+                # that service's analytics_topics.py - see its module
+                # docstring for why it no longer writes to Postgres itself).
+                # Known limitation: /results always serves the *latest*
+                # output folder on the analytics service, so this assumes no
+                # other /analyze call lands on the same service while this
+                # poll is in flight - fine for this project's one-trigger-
+                # at-a-time usage, not safe for concurrent triggers.
+                await self._apply_topic_writeback(session, base_url, headers)
+
+    async def _apply_topic_writeback(self, session, base_url: str, headers: dict,
+                                      max_wait_seconds: int = 120, poll_interval: int = 2) -> None:
+        max_tries = max_wait_seconds // poll_interval
+        files = []
+        for attempt in range(max_tries + 1):
+            try:
+                async with session.get(f"{base_url}/results", headers=headers) as resp:
+                    if resp.status != 200:
+                        self._logger.warning(
+                            "Topic write-back: GET %s/results returned %s", base_url, resp.status)
+                        return
+                    status_payload = await resp.json(content_type=None)
+            except Exception as ex:
+                # A heavy /analyze run (CPU-bound NMF/rules work in a
+                # FastAPI BackgroundTask) can make the analytics service
+                # briefly unresponsive to new connections - treat that the
+                # same as "not finished yet" and keep polling, rather than
+                # giving up on the first transient reset/timeout.
+                if attempt == max_tries:
+                    self._logger.error(
+                        "Topic write-back: failed to poll %s/results after %d attempt(s): %s",
+                        base_url, attempt + 1, ex)
+                    return
+                self._logger.warning(
+                    "Topic write-back: %s/results unreachable (%s), retrying: %s",
+                    base_url, type(ex).__name__, ex)
+                await asyncio.sleep(poll_interval)
+                continue
+
+            files = status_payload.get("files") or []
+            if "error.log" in files:
+                self._logger.warning(
+                    "Topic write-back: %s's latest analysis run failed (error.log present) - skipping.",
+                    base_url)
+                return
+            if "done.txt" in files:
+                break
+            if attempt == max_tries:
+                self._logger.warning(
+                    "Topic write-back: %s's analysis did not finish within %ss - skipping.",
+                    base_url, max_wait_seconds)
+                return
+            await asyncio.sleep(poll_interval)
+
+        if "topic_assignments.json" not in files:
+            self._logger.info(
+                "Topic write-back: %s's run wrote no topic_assignments.json "
+                "(likely skipped - see that service's own logs) - nothing to apply.",
+                base_url)
+            return
+
+        try:
+            async with session.get(f"{base_url}/results/topic_assignments.json", headers=headers) as resp:
+                if resp.status != 200:
+                    self._logger.warning(
+                        "Topic write-back: fetching topic_assignments.json from %s returned %s",
+                        base_url, resp.status)
+                    return
+                assignments_payload = await resp.json(content_type=None)
+        except Exception as ex:
+            self._logger.error(
+                "Topic write-back: failed to fetch topic_assignments.json from %s: %s", base_url, ex)
+            return
+
+        try:
+            applied = await analytics_topics_writeback.apply_topic_assignments(
+                self._unit_of_work.session, assignments_payload)
+            self._logger.info(
+                "Topic write-back: applied %d TopicId update(s) from %s.", applied, base_url)
+        except Exception as ex:
+            self._logger.error(
+                "Topic write-back: failed to apply topic assignments from %s: %s", base_url, ex)
 
     async def get_comments_for_senders(self, sender_ids: List[int], country: str):
         # базовий запит

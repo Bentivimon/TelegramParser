@@ -40,8 +40,14 @@ Write-Host "Restoring from: $BaseBackupDir" -ForegroundColor Cyan
 $started = Get-Date
 
 # 0. Clean up any leftovers from a previous (e.g. failed) drill run.
-docker rm -f $TestContainerName 2>$null | Out-Null
-docker volume rm "${TestContainerName}_data" 2>$null | Out-Null
+# try/catch, not just 2>$null: on PowerShell 7.4+,
+# $PSNativeCommandUseErrorActionPreference defaults to $true, so a native
+# command's non-zero exit code becomes a terminating error under
+# $ErrorActionPreference = "Stop" above REGARDLESS of stream redirection -
+# "docker rm" on a container that doesn't exist yet (first run) would
+# otherwise abort the whole script right here.
+try { docker rm -f $TestContainerName *>$null } catch {}
+try { docker volume rm "${TestContainerName}_data" *>$null } catch {}
 
 try {
     Write-Host "[1/5] Creating a fresh volume and extracting the base backup into it..."
@@ -68,7 +74,11 @@ try {
     $ready = $false
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Seconds 2
-        docker exec $TestContainerName pg_isready -U postgres 2>$null | Out-Null
+        # Same try/catch reason as the cleanup above: pg_isready returning
+        # non-zero (the expected, normal state on every iteration before
+        # Postgres is ready) must not itself abort the script - only
+        # $LASTEXITCODE below decides when to stop polling.
+        try { docker exec $TestContainerName pg_isready -U postgres *>$null } catch {}
         if ($LASTEXITCODE -eq 0) { $ready = $true; break }
     }
     if (-not $ready) {
@@ -78,8 +88,17 @@ try {
     }
 
     Write-Host "[4/5] Verifying data is queryable..."
-    $countOutput = docker exec $TestContainerName psql -U postgres -d telegram -t -c 'SELECT count(*) FROM "Comments";'
-    $count = $countOutput.Trim()
+    # Piped via stdin, not `psql -c "..."` as an argv - on Windows, embedded
+    # double-quoted identifiers ("Comments") in a native exe's command-line
+    # argument get silently stripped by Windows' own argv parsing (not
+    # PowerShell's), which then makes Postgres fold the identifier to
+    # lowercase (relation "comments" does not exist) - see
+    # docs/manual_test_plan.md's "Windows / PowerShell equivalents" section
+    # for the same bug, hit and fixed there first.
+    $countOutput = @'
+SELECT count(*) FROM "Comments";
+'@ | docker exec -i $TestContainerName psql -U postgres -d telegram -t
+    $count = if ($countOutput) { ($countOutput -join "").Trim() } else { "" }
     Write-Host "  Comments row count in restored instance: $count"
     if (-not $count -or $count -eq "0") {
         Write-Host "[WARN] Row count is empty or zero - restore may not have worked as expected. Investigate before trusting this backup." -ForegroundColor Yellow
@@ -99,6 +118,6 @@ try {
 }
 finally {
     Write-Host "Tearing down the throwaway container/volume..."
-    docker rm -f $TestContainerName 2>$null | Out-Null
-    docker volume rm "${TestContainerName}_data" 2>$null | Out-Null
+    try { docker rm -f $TestContainerName *>$null } catch {}
+    try { docker volume rm "${TestContainerName}_data" *>$null } catch {}
 }

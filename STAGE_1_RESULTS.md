@@ -16,7 +16,7 @@ test genuinely exists and has been run.
 | З3 / П3. LID | ≥95% | | |
 | З3 / П3. Нормалізація | ≥98% | | |
 | З3 / П3. Пошук | p95 ≤2 с | | |
-| D3.1. Інтегрований прототип | Збір + WORM + індекси | | |
+| D3.1. Інтегрований прототип | Збір + WORM + індекси | Passed live, 2026-12-02 (`tests/test_end_to_end.py`, full Docker stack, real Postgres) - see "D31-INTEGRATION" section below | tests/test_end_to_end.py |
 
 ## Related preliminary measurements (2026-09-22 testkit run) - not yet
 ## certifying values for the table above
@@ -144,17 +144,55 @@ explicit open item rather than guessed at.
 + `sessions/` copy + retention pruning), `backup/daily_check.ps1` (WAL-
 archiving health check + daily `sessions/` copy), and
 `backup/restore_drill.ps1` (restores the latest base backup into a
-throwaway container and verifies it is queryable, timing the run) now
-exist, with continuous WAL archiving configured in `docker-compose.yml`'s
+throwaway container and verifies it is queryable, timing the run) exist,
+with continuous WAL archiving configured in `docker-compose.yml`'s
 `postgres` service - see `docs/backup_recovery.md` and
-`backup/README.md`. This is **not** the same as a certified RPO/RTO
-result: nothing is scheduled to run unattended yet (that needs a manual
-Task Scheduler registration step), and `restore_drill.ps1` has not yet
-been run for an actual timed measurement - do not fill an RTO value into
-the table above until it has, with the real elapsed time from that run.
-Point-in-time-to-latest recovery (base backup + replaying the
+`backup/README.md`.
+
+**Run live end-to-end on 2026-12-02** against the real stack (250158
+real `Comments` rows): `docker compose up -d --force-recreate postgres`
+confirmed `archive_mode = on`; a forced `pg_switch_wal()` confirmed
+segments actually land under `backups/wal_archive/` (50 segments present
+after normal activity + the forced switch); `daily_check.ps1` reported
+`[OK] WAL archive has 50 segment(s) from the last 24h` and copied
+`sessions/`; `full_backup.ps1` produced a 102MB base backup + a
+`sessions/` copy and pruned 53 WAL segments past the 4-week retention
+window; `restore_drill.ps1` restored that base backup into a throwaway,
+isolated container (never touching the real `telegram_parser_db`) and
+confirmed it came up queryable with exactly **250158** `Comments` rows -
+an exact match against production, not just "non-empty". **RTO measured:
+34.8 seconds** (this one run, this one backup size/hardware - not a
+statistical claim).
+
+Getting to that result required fixing **three real bugs in
+`restore_drill.ps1` itself**, all surfaced only by actually running it
+for the first time:
+1 and 2: two `docker rm`/`pg_isready` calls relied on `2>$null` to
+   suppress a native command's non-zero exit code, which does not work
+   on PowerShell 7.4+ (`$PSNativeCommandUseErrorActionPreference`
+   defaults to `$true` there, so a non-zero exit becomes a terminating
+   error under `$ErrorActionPreference = "Stop"` regardless of stream
+   redirection). The `pg_isready` readiness-polling loop was the more
+   serious of the two: it would have thrown on the very first iteration
+   where Postgres wasn't ready yet, which is the *normal* state on every
+   run - meaning this script could never have completed on that
+   PowerShell version. Fixed with `try { ... } catch {}` around each
+   call.
+2. The final verification query (`psql -c 'SELECT count(*) FROM
+   "Comments";'`) hit the exact same Windows/native-exe argument-quoting
+   bug already documented in `docs/manual_test_plan.md`'s "Windows /
+   PowerShell equivalents" section: the embedded double-quoted
+   `"Comments"` silently lost its quotes crossing into `docker exec`'s
+   argv on Windows, so Postgres folded it to `comments` and raised
+   `relation "comments" does not exist`. Fixed the same way as that
+   section: piped via stdin instead of `-c`.
+
+Still true: nothing is scheduled to run unattended yet (needs a manual
+Task Scheduler registration step - the `schtasks` commands in
+`backup/README.md` are examples, not yet registered), and
+point-in-time-to-latest recovery (base backup + replaying the
 separately-archived WAL past it, rather than just restoring the base
-backup on its own) is also not yet scripted.
+backup on its own) is still not scripted.
 
 ## Audit log implementation (not yet certifying "З1/П1. Аудит ІБ")
 
@@ -186,14 +224,25 @@ catch a privileged attacker recomputing the whole `AuditLog` table
 self-consistently after a checkpoint was already taken.
 `tests/test_audit_anchor.py` covers the pure hash-chain math (valid
 chain, tampered/deleted checkpoint, rewritten/deleted anchored row) the
-same way `tests/test_audit.py` does for `AuditLog` - not yet run against
-a live container, deferred to the next joint testing pass along with
-everything else in this update. This is still a **local, periodic**
-anchor: nothing is scheduled to take checkpoints unattended yet, and the
-checkpoint files have not been copied off the primary host, so a
-privileged attacker with root on that host could still defeat it by also
-deleting/rewriting the checkpoint files themselves - see
-`docs/security_policy.md`'s "Audit logging" section.
+same way `tests/test_audit.py` does for `AuditLog`.
+
+**Run live against the real stack on 2026-12-02**:
+`write_anchor_checkpoint.py` took a checkpoint of the then-current chain
+tip and `verify_anchor_chain.py` confirmed it matches the live
+`AuditLog` table; a deliberate tamper test (hand-editing one row's
+`Hash` via `UPDATE "AuditLog" SET "Hash"='deadbeef' WHERE "Id" = 1`) was
+then run against `AuditLogRepository.verify_chain()` (the deeper,
+full-table check, exercised both standalone and via
+`tests/test_end_to_end.py`'s own chain-verification step) and correctly
+reported a single `ChainViolation` at `Id=1`, with no false-positive
+cascading onto later, untouched rows - confirming the chain-break
+localizes to the actual tampered row rather than flagging everything
+downstream of it. This is still a **local, periodic** anchor: nothing is
+scheduled to take checkpoints unattended yet, and the checkpoint files
+have not been copied off the primary host, so a privileged attacker with
+root on that host could still defeat it by also deleting/rewriting the
+checkpoint files themselves - see `docs/security_policy.md`'s "Audit
+logging" section.
 
 ## RBAC implementation (not a П1-П3 metric - descriptive; management-app only)
 
@@ -216,9 +265,23 @@ unchanged, until named per-person keys are actually configured.
 `tests/test_rbac.py` covers the registry-parsing (legacy fallback, the
 empty-string-from-docker-compose case, malformed JSON, missing
 actor/role, unknown role) and permission-check logic directly, the same
-DB-free style as `tests/test_audit.py` / `tests/test_audit_anchor.py` -
-not yet run against a live container, deferred to the next joint
-testing pass along with the rest of this update.
+DB-free style as `tests/test_audit.py` / `tests/test_audit_anchor.py`.
+
+**Run live against the real stack on 2026-12-02** via direct `curl`
+calls through `management-app`'s RBAC-protected routes with
+`MANAGEMENT_API_KEYS` configured for `analyst`/`collector` roles plus
+the legacy admin key: a request with an unrecognized key and a request
+with a known-but-unauthorized role both correctly returned **403**
+(confirmed by reading `rbac.py`: this module deliberately never returns
+401 for either case - `get_identity()` and `require_permission(...)`'s
+wrapper both raise 403 uniformly, arguably to avoid revealing whether a
+key exists at all - this is intentional design, not a bug, correcting
+earlier guidance in this project's own test plan that expected a 401).
+A request with a correctly-scoped key returned 200. One transient `000`
+(curl connection failure) was observed on the very first call right
+after `docker compose up -d`, traced to the container being marked "Up"
+before uvicorn finished binding its port - not an RBAC defect, confirmed
+by the identical request succeeding seconds later.
 
 Explicitly out of scope: the two analytics services (ChannelAudience,
 Detection) are untouched - they still check one shared
@@ -240,14 +303,42 @@ Docker Compose `${VAR}` substitution, sourced from a gitignored root
 are the committed placeholder templates.
 
 This is **not** a rotation: the values now living in `.env` are the same
-ones that were previously hardcoded and have been visible in this
-repository's git history. While doing this work, a second, pre-existing
-leak was found - `telegramparser.client/.env` (the real client-UI admin
-password) was already tracked in git, with no `.gitignore` entry for any
-`.env` file at all before this pass. That file now has an `.env.example`
-counterpart and `.gitignore` coverage, but it has not yet been removed
-from git history, and none of the exposed values (API key, analytics
-token, Postgres password, admin password) have been rotated to fresh
+ones that were previously hardcoded. A second, pre-existing leak was
+found during this work - `telegramparser.client/.env` (a real client-UI
+admin credential) was already tracked in git, with no `.gitignore` entry
+for any `.env` file at all before this pass.
+
+**2026-12-01/02: this leak briefly went live in the public GitHub repo,
+and was then properly purged.** The repository was made public (per the
+project's grant ТЗ - "Відкрита наука" requires the source to be
+published openly) before the git-history purge below had been done; a
+direct check of `telegramparser.client/.env`'s commit history on
+GitHub confirmed the original leaking commits were visible while the
+repo was public. The repo was switched back to private immediately on
+noticing this. A `gitleaks` scan of the full history then found **two
+real hardcoded secret values** (not just the one `.env` file -  the same
+two values were also hardcoded directly in several still-live source
+files, e.g. `app.py`/`Analytics.jsx`, going back to the original .NET
+version) plus 4 harmless false positives (example RBAC keys in
+`docs/manual_test_plan.md`). Both real values were confirmed never
+deployed anywhere live and dead/unused, and only one local clone of the
+repo existed, making a history rewrite safe. Fixed with
+`git filter-repo --replace-text <rules>` (redacting both secret
+*strings* wherever they appear across any commit/blob, not just
+deleting one file's history - `--path --invert-paths` alone would have
+destroyed the history of files that still legitimately exist today),
+verified clean by both a direct `git log --all -p | grep` for the
+values (empty) and a repeat `gitleaks` scan (15 -> 4, only the known-fake
+findings remaining), then force-pushed and republished as public.
+One residual, low-risk note: a now-orphaned commit remained reachable
+by its exact SHA on GitHub for a time after the force-push (standard
+GitHub dangling-commit behaviour, not a failed purge) - moot here since
+both values are confirmed dead, but the general lesson holds regardless
+of history rewriting: anything ever pushed to a public (even briefly
+public) repo should be treated as permanently compromised.
+
+None of the exposed values (API key, analytics token, Postgres
+password, the client-UI admin credential) have been rotated to fresh
 ones - see `docs/security_policy.md`'s "Key / secret management" section
 for the full remaining gap list.
 
@@ -271,14 +362,25 @@ every run would permanently grow production's audit trail.
 
 This test skips itself with a clear reason if no live Postgres is
 reachable, so `pytest tests/` still stays green without the Docker
-stack up - but it has **not yet actually been run** against the live
-stack (deferred, like `tests/test_audit_anchor.py` and
-`tests/test_rbac.py`, to the next joint testing pass). Every repository/
-model call it makes was checked by hand against the real signatures in
-`raw_storage.py`, `repositories.py`, `export_catalog.py`,
-`language_id.py`, `text_normalize.py`, and
-`sandbox/synthetic_data/generate.py`, but that is not a substitute for
-actually executing it.
+stack up.
+
+**Run live on 2026-12-02 against the real Docker stack: 1 passed.**
+Getting there required fixing two real infrastructure bugs, both
+invisible from reading the code and surfaced only by actually executing
+it for the first time: (1) an unpinned `pip install pytest` picked up a
+broken `pytest==9.2.0` that crashed on its own `pytest_sessionstart` -
+fixed by pinning `pytest==8.3.4`; (2) this test's `_run()` helper called
+`asyncio.run()` three separate times while sharing `db.py`'s
+module-level async connection pool across those loop boundaries, which
+on Windows surfaces as `asyncpg.exceptions.InterfaceError: cannot
+perform operation: another operation is in progress` once a pooled
+connection outlives the event loop it was opened on - fixed by disposing
+the engine (`await engine.dispose()`) at the end of every `_run()` call.
+The full suite (`pytest tests/`) passed **105 passed, 3 skipped**
+afterwards. Every repository/model call this test makes was already
+checked by hand against the real signatures before this run, and that
+hand-check turned out accurate - the live run found no logic defects in
+the test itself, only the two infrastructure issues above.
 
 ## Metadata validation implementation (not yet certifying "P2. Обов'язкові поля >=99%")
 
@@ -288,9 +390,21 @@ collection run against the required-field list in
 summary (total/valid/invalid, separate unknown-sender and non-text
 counts) into that run's `raw_storage/<collection_id>/` directory.
 Purely observational - a record failing validation is still collected
-and stored, just counted. `tests/test_metadata.py` covers the logic
-directly (not yet run - deferred). The actual >=99% figure needs a real
-control sample run through this and has not been measured.
+and stored, just counted. `tests/test_metadata.py`'s logic was run as
+part of the full `pytest tests/` pass on 2026-12-02 (105 passed, 3
+skipped overall).
+
+The one real collection run so far
+(`raw_storage/34946a94-231e-460d-8fd5-cf8ac5d5d107/`, 2026-11-30) has no
+`metadata_validation.json` - checked and confirmed this is expected, not
+a wiring bug: `git log --oneline --all -- TelegramParser.ServerPy/metadata_validation.py`
+shows exactly one commit in the entire repo history (2026-12-02's), i.e.
+this file and its call site in `telegram_management_service.py` were
+written and first committed only during this testing pass, after that
+Nov-30 run already happened. Live end-to-end verification against a
+*new* collection would need an actual QR-login Telegram session, which
+is out of scope for this pass. The actual >=99% figure still needs a
+real control sample run through this and has not been measured.
 
 ## Chain-of-custody RAW->ANALYTICS + analytics audit/RBAC (2026-11-30)
 
@@ -312,8 +426,15 @@ this, found and fixed a second hardcoded `ANALYTICS_API_TOKEN` value (in
 `telegram_management_service.py`, missed by the original Z1-SECRETS
 pass).
 
-None of this has been run against the live stack yet - deferred to the
-next joint testing pass, same as the rest of this update.
+**Run live against the real stack on 2026-12-02**, as part of the same
+DMZ/transfer verification below: the resulting `provenance.json` for a
+real 248973-row analysis run correctly recorded
+`"mode": "transfer"`, the real `CollectionId`
+(`34946a94-231e-460d-8fd5-cf8ac5d5d107`), the real date range, and a
+SHA-256 for every output file it produced (including the new
+`topic_assignments.json` - see the TF-IDF/NMF section below), confirming
+the RAW -> ANALYTICS link holds for a genuine live run, not just by
+reading the code.
 
 ## TF-IDF/NMF topic persistence (Z3 "keywords/topics")
 
@@ -328,28 +449,68 @@ never wrote them anywhere durable.
 Added `sql/migrations/0005_topics.sql` (new `Topics` table,
 `Comments.TopicId` FK column - also folded into `sql/create_tables.sql`
 for a from-scratch install, and the `Topic`/`Comment.TopicId` SQLAlchemy
-model in `models.py`) and
-`TelegramParser.ChannelAudience/analytics_topics.py`, which
-`run_analysis()` now calls after fitting the topic model: writes one
-`Topics` row per (this run, channel in the snapshot, topic index) and
-points each comment's `TopicId` at the row matching its own channel and
-assigned topic index. Shares one `AnalysisRunId` with that same run's
-`provenance.json` (`analytics_provenance.write_provenance_manifest()`
-now accepts an optional `run_id` so the two can be cross-referenced).
-Degrades gracefully - logs a warning and returns without raising - if
-migration 0005 is not applied; the rest of the run's output is
-unaffected either way, same convention as every other migration-gated
-column in this project.
+model in `models.py`).
 
-`tests/test_analytics_topics.py` covers the two guard clauses that run
-before any DB access (missing `Id` column, a `topic_labels` length
-mismatch) against a stub engine whose `.begin()` raises if reached -
-proving those guards actually short-circuit rather than coincidentally
-returning 0. The real INSERT/UPDATE path, and whether per-channel topic
-scoping behaves as intended against a live Postgres database, has not
-been run - deferred to the next joint testing pass, same as everything
-else in this update. Migration 0005 itself has NOT been applied to the
-production database.
+**A real architectural bug was found and fixed on 2026-12-02, live
+against the real stack**, not caught by `tests/test_analytics_topics.py`
+because that test only exercises the two DB-free guard clauses. The
+original design had `TelegramParser.ChannelAudience/analytics_topics.py`
+open its **own** direct `create_engine(...)` connection to `postgres`
+and write `Topics`/`Comments.TopicId` itself, inside `run_analysis()`.
+That is fundamentally incompatible with the Z1-OFFLINE-FIRST DMZ network
+split below: `channel-audience-app` has no network route to `postgres`
+at all under that topology, so every such write failed with
+`psycopg2.OperationalError: could not translate host name "postgres"`
+- and the `try/except` around it silently swallowed that, logging a
+misleading `"most likely migration not applied"` warning instead of the
+real cause. Confirmed live: with migration 0005 actually applied and a
+real 250158-row analysis run completed, `Comments.TopicId` stayed NULL
+for every single row, and the log showed exactly that OperationalError.
+
+**Fixed by moving the Postgres write to `management-app`**, which still
+has a route to `postgres` (it sits on both `collection_net` and
+`analytics_net`). `analytics_topics.py` (ChannelAudience/Detection side)
+now only serializes the per-run topic assignments to a
+`topic_assignments.json` file inside its own output folder, covered by
+the existing `/results` and `/results/{filename}` endpoints like any
+other output file - no new endpoint needed. A new module,
+`TelegramParser.ServerPy/analytics_topics_writeback.py`, does the actual
+`INSERT INTO "Topics"` / `UPDATE "Comments" SET "TopicId"` using
+management-app's own connection.
+`telegram_management_service.py`'s `run_data_analysis_async()` now polls
+the analytics service's `/results` for `done.txt` after `POST /analyze`
+returns (which only means "queued", since `run_analysis()` is a FastAPI
+`BackgroundTask`) before fetching and applying that file - with a
+120-second timeout and graceful skip (not a failure) if a service never
+produces `topic_assignments.json` (e.g. `detection-app`, which has no
+topics feature at all). One more real bug surfaced and was fixed during
+this: `asyncpg` (unlike `psycopg2`) requires an actual `datetime` object
+for a `TIMESTAMPTZ` bind parameter via raw `text()`, not an ISO string -
+the first live attempt failed with
+`asyncpg.exceptions.DataError: invalid input for query argument $5:
+'...' (expected a datetime.date or datetime.datetime instance, got
+'str')`, fixed with `datetime.fromisoformat(...)` before binding (same
+reason `audit_log.py` already stores a `datetime` object rather than its
+`.isoformat()` string, per that file's own comment on it).
+
+**Verified live end-to-end on 2026-12-02** against all 250158 real
+`Comments` rows: migration 0005 applied; `run_data_analysis_async()`
+triggered manually against the real stack; `channel-audience-app`'s NMF
+run completed and wrote `topic_assignments.json`; `management-app`
+polled, fetched it, and committed the write-back - **90 `Topics` rows**
+(9 channels x 10 topics) and **248973 of 250158** `Comments.TopicId`
+values populated (the remaining 1185 were excluded upstream, at
+`load_data()`'s row count - the loaded/transferred snapshot itself was
+248973 rows per that run's `provenance.json`, not a loss introduced by
+the topic write-back). `detection-app`'s poll correctly timed out after
+120s with no error (it has no `topic_assignments.json` to produce) -
+confirmed non-fatal to the overall trigger.
+
+`tests/test_analytics_topics.py` still only covers the two guard
+clauses that run before any file/DB access (missing `Id` column, a
+`topic_labels` length mismatch) against a stub - worth extending to
+cover the new file-based path and `analytics_topics_writeback.py`
+directly, not yet done.
 
 ## Offline-first / DMZ network separation (Z1-OFFLINE-FIRST)
 
@@ -391,10 +552,35 @@ compensates for not having network-level isolation of the transfer
 itself, but has not been evaluated as sufficient for an actual
 network-crossing transfer.
 
-**"Test: analytics with no network" has NOT been run.** The property
-("these containers cannot reach postgres") is true by construction of
-`docker-compose.yml` as written, but nobody has brought the stack up and
-confirmed it - `tests/test_analytics_transfer.py` covers the encryption
-round-trip and failure modes in isolation (DB-free), not the network
-topology itself. Deferred to the next joint testing pass, same as
-everything else in this update.
+**"Test: analytics with no network" was run live on 2026-12-02** -
+`tests/test_analytics_transfer.py` already covered the encryption
+round-trip and failure modes in isolation (DB-free); this is the live
+network-topology check that no pytest run can do:
+
+- `docker network ls` confirmed both `telegramparser_collection_net` and
+  `telegramparser_analytics_net` exist as separate bridge networks.
+- `docker compose exec channel-audience-app python3 -c
+  "socket.gethostbyname('postgres')"` raised `socket.gaierror` (no
+  route) - confirming the isolation is real, not just a code path that
+  happens not to be exercised.
+- The same command from `management-app` resolved without error
+  (confirming it, and only it, sits on both networks).
+- A live transfer file's first 200 bytes decoded to
+  `gAAAAA...` - the standard Fernet token prefix (version byte +
+  timestamp), confirming genuine ciphertext, not a readable CSV header.
+- **Negative test**: temporarily commented out `ANALYTICS_TRANSFER_KEY`
+  in `.env` and re-triggered - `run_data_analysis_async()` failed hard
+  with `"Failed to build the Z1-OFFLINE-DMZ analytics transfer snapshot
+  ... ANALYTICS_TRANSFER_KEY is not set"`, wrote **zero** new files
+  under `analytics_transfer/` (confirmed: directory listing unchanged
+  before/after), and made **no** attempt to fall back to direct
+  Postgres access from the analytics services (which would be
+  impossible anyway given the network split) - confirming this is a
+  hard requirement, not a silent degrade. Key restored and
+  `management-app` recreated afterwards.
+
+This also uncovered the real bug described in the "TF-IDF/NMF topic
+persistence" section above: the topic write-back path had its own,
+separate direct-to-Postgres connection that this network split broke
+silently. Fixed there, not here - this section's own transfer mechanism
+was already correctly network-isolated throughout.

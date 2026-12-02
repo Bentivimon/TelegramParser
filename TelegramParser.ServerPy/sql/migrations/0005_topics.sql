@@ -8,11 +8,15 @@
 --   docker exec -i telegram_parser_db psql -U postgres -d telegram \
 --     < TelegramParser.ServerPy/sql/migrations/0005_topics.sql
 --
--- Degrades gracefully if NOT applied: TelegramParser.ChannelAudience's
--- write-back of topic assignments (see analytics_topics.py) is wrapped
--- in try/except and simply skips itself, logging a warning, if the
--- "Topics" table or "Comments"."TopicId" column does not exist yet -
--- the rest of that service's analysis (CSV/graph outputs) is
+-- Degrades gracefully if NOT applied: management-app's write-back of
+-- topic assignments (see TelegramParser.ServerPy/analytics_topics_writeback.py,
+-- called from telegram_management_service.py's run_data_analysis_async())
+-- is wrapped in try/except and simply skips itself, logging a warning,
+-- if the "Topics" table or "Comments"."TopicId" column does not exist
+-- yet - the rest of the analysis (CSV/graph outputs, produced by
+-- TelegramParser.ChannelAudience, which under Z1-OFFLINE-DMZ only
+-- writes the raw topic_assignments.json file management-app reads, not
+-- Postgres itself - see that service's analytics_topics.py) is
 -- unaffected either way. Independent of migrations 0001-0004 - any
 -- subset can be applied, in any order.
 --

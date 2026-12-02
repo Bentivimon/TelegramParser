@@ -534,8 +534,8 @@ def run_analysis(folder: str, input_path: str | None = None):
         # Z3 TF-IDF/NMF persistence (checklist Z3's "keywords/topics" line -
         # see analytics_topics.py's module docstring). Best-effort: logs and
         # continues if sql/migrations/0005_topics.sql hasn't been applied.
-        analytics_topics.write_topic_assignments(
-            engine, df, topic2, topic_keywords2,
+        analytics_topics.write_topic_assignments_file(
+            folder, df, topic2, topic_keywords2,
             analysis_run_id=analysis_run_id,
             created_utc_iso=datetime.now(timezone.utc).isoformat(),
         )
