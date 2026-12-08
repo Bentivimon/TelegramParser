@@ -20,7 +20,7 @@ pending a few confirmations).
 - `TelegramParser.ServerPy/` - FastAPI + Telethon (MTProto user-account
   client) backend: QR-code authorization, comment collection from a
   channel's linked discussion group, SQLAlchemy/asyncpg persistence to
-  Postgres, and a background worker that triggers downstream analytics.
+  PostgreSQL, and a background worker that triggers downstream analytics.
 - `TelegramParser.ChannelAudience/` and `TelegramParser.Detection/` - two
   separate FastAPI analytics microservices (topic modelling / network
   analysis, and coordinated-comment detection) triggered via `POST /analyze`.
